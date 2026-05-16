@@ -1,0 +1,2151 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0a1628">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="نظام العهدة">
+<title>نظام العهدة</title>
+<link rel="manifest" id="pwa-manifest">
+<link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@300;400;500;700;800;900&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+
+<!-- Firebase SDK -->
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged, createUserWithEmailAndPassword } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+import { getFirestore, collection, addDoc, getDocs, doc, deleteDoc, updateDoc, query, orderBy, onSnapshot, setDoc, getDoc, where } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+// ══════════════════════════════════════════════
+// FIREBASE CONFIG
+// ══════════════════════════════════════════════
+const firebaseConfig = {
+  apiKey: "AIzaSyAcG4GVkM2RjeQoFXCxiQrRUcdlYHSwKm8",
+  authDomain: "ohdah-app-47826.firebaseapp.com",
+  projectId: "ohdah-app-47826",
+  storageBucket: "ohdah-app-47826.firebasestorage.app",
+  messagingSenderId: "244828328975",
+  appId: "1:244828328975:web:662f5eaabb819e0c507f7a"
+};
+
+const app  = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db   = getFirestore(app);
+
+// ══════════════════════════════════════════════
+// CONFIG
+const METER_PRICE = 14;
+const EL = {fuel:'⛽ وقود',food:'🍱 وجبات',water:'💧 مياه',tools:'🔧 أدوات',trans:'🚗 نقل',other:'📦 أخرى'};
+const TL = {meter:'📏 أمتار',custody_r:'📥 استلام',custody_d:'📤 تسليم',expense:'💸 مصروف'};
+
+const ALL_PAGES = [
+  { id:'pg-dash',    label:'🏠 الصفحة الرئيسية', icon:'🏠' },
+  { id:'pg-meters',  label:'📏 سندات الأمتار',    icon:'📏' },
+  { id:'pg-custody', label:'🗂 العهدة',            icon:'🗂' },
+  { id:'pg-expense', label:'💸 المصروفات',          icon:'💸' },
+  { id:'pg-ledger',  label:'📒 دفتر الحركات',      icon:'📒' },
+  { id:'pg-report',  label:'📊 التقارير',           icon:'📊' },
+  { id:'pg-shifts',  label:'🔄 الورديات',           icon:'🔄' },
+  { id:'pg-users',   label:'👥 إدارة المستخدمين',  icon:'👥', adminOnly:true },
+  { id:'pg-settings',label:'⚙️ الإعدادات',         icon:'⚙️', adminOnly:true },
+];
+
+// الصلاحيات الافتراضية للأدوار
+const DEFAULT_PERMS = {
+  admin:  ['pg-dash','pg-meters','pg-custody','pg-expense','pg-ledger','pg-report','pg-shifts','pg-users','pg-settings'],
+  editor: ['pg-meters','pg-custody','pg-expense','pg-shifts'],
+  viewer: ['pg-dash','pg-report'],
+};
+
+function getPagesForUser(userData) {
+  if (userData.role === 'admin') return DEFAULT_PERMS.admin;
+  // صلاحيات مخصصة إذا وُجدت
+  if (userData.customPages && userData.customPages.length > 0) return userData.customPages;
+  return DEFAULT_PERMS[userData.role] || DEFAULT_PERMS.editor;
+}
+const PAGE_TITLES = {
+  'pg-dash':'الرئيسية','pg-meters':'سندات الأمتار','pg-custody':'العهدة',
+  'pg-expense':'المصروفات','pg-ledger':'دفتر الحركات','pg-report':'التقارير',
+  'pg-shifts':'الورديات','pg-users':'إدارة المستخدمين','pg-settings':'الإعدادات'
+};
+const ROLE_LABELS = {admin:'مدير',editor:'محرر',viewer:'مراقب'};
+const ROLE_COLORS = {admin:'var(--b500)',editor:'var(--green)',viewer:'var(--amber)'};
+
+// STATE
+let currentUser = null;
+let currentRole = null;
+let currentPages = [];
+let DB_entries  = [];
+let unsubEntries = null;
+
+// HELPERS
+const uid  = () => Date.now().toString(36) + Math.random().toString(36).slice(2,5);
+const fEN  = n => (n||0).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+const fENn = n => (n||0).toLocaleString('en-US');
+const fD   = d => { if(!d) return '—'; const p=d.split('-'); return `${p[2]}/${p[1]}/${p[0]}`; };
+const bCls = b => b>=0 ? 'td-bp' : 'td-bn';
+const set  = (id,v) => { const el=document.getElementById(id); if(el) el.textContent=v; };
+
+// ══════════════════════════════════════════════
+// AUTH STATE
+// ══════════════════════════════════════════════
+onAuthStateChanged(auth, async (user) => {
+  if (user) {
+    currentUser = user;
+    try {
+      const userDoc = await getDoc(doc(db, 'users', user.uid));
+      if (userDoc.exists()) {
+        const data = userDoc.data();
+        // تحقق أن الحساب غير محذوف
+        if (data.deleted) {
+          await signOut(auth);
+          return;
+        }
+        currentRole  = data.role || 'custom';
+        currentPages = getPagesForUser(data);
+        const displayName = data.displayName || user.email.split('@')[0];
+        showApp(displayName);
+      } else {
+        // تحقق: هل يوجد أي مدير في النظام؟
+        const allUsers = await getDocs(collection(db, 'users'));
+        const hasAdmin = allUsers.docs.some(d => d.data().role === 'admin');
+        if (!hasAdmin) {
+          // أول مستخدم فقط يصبح مديراً
+          await setDoc(doc(db, 'users', user.uid), {
+            email: user.email,
+            displayName: user.email.split('@')[0],
+            role: 'admin',
+            customPages: DEFAULT_PERMS.admin,
+            createdAt: new Date().toISOString()
+          });
+          currentRole  = 'admin';
+          currentPages = DEFAULT_PERMS.admin;
+          showApp(user.email.split('@')[0]);
+        } else {
+          // مستخدم غير مسجل في النظام — ليس له صلاحية
+          await signOut(auth);
+          showLogin();
+          setTimeout(() => {
+            const errEl = document.getElementById('auth-error');
+            if (errEl) { errEl.textContent = 'حسابك غير مفعّل — تواصل مع مدير النظام'; errEl.classList.add('show'); }
+          }, 300);
+        }
+      }
+    } catch(e) {
+      console.error('Auth error:', e);
+      showLogin();
+    }
+  } else {
+    currentUser  = null;
+    currentRole  = null;
+    currentPages = [];
+    showLogin();
+  }
+});
+
+// ══════════════════════════════════════════════
+// LOGIN / LOGOUT
+// ══════════════════════════════════════════════
+window.doLogin = async function() {
+  const email = (document.getElementById('auth-email').value || '').trim();
+  const pass  = (document.getElementById('auth-password').value || '').trim();
+  const errEl = document.getElementById('auth-error');
+  errEl.classList.remove('show');
+
+  if (!email || !pass) {
+    errEl.textContent = 'أدخل البريد الإلكتروني وكلمة المرور';
+    errEl.classList.add('show'); return;
+  }
+  const btn = document.getElementById('login-btn');
+  btn.textContent = 'جاري الدخول...'; btn.disabled = true;
+
+  try {
+    await signInWithEmailAndPassword(auth, email, pass);
+  } catch(e) {
+    btn.textContent = 'دخول'; btn.disabled = false;
+    errEl.textContent = 'البريد الإلكتروني أو كلمة المرور غير صحيحة';
+    errEl.classList.add('show');
+    document.getElementById('auth-password').value = '';
+  }
+};
+
+window.doLogout = async function() {
+  if (!confirm('هل تريد تسجيل الخروج؟')) return;
+  if (unsubEntries) { unsubEntries(); unsubEntries = null; }
+  await signOut(auth);
+};
+
+function showLogin() {
+  document.getElementById('auth-screen').classList.remove('hidden');
+  document.getElementById('app-wrap').classList.add('hidden');
+  document.getElementById('login-btn').textContent = 'دخول';
+  document.getElementById('login-btn').disabled = false;
+}
+
+function showApp(displayName) {
+  document.getElementById('auth-screen').classList.add('hidden');
+  document.getElementById('app-wrap').classList.remove('hidden');
+
+  set('tb-username', displayName);
+  const roleAr = {admin:'مدير النظام', editor:'محرر', viewer:'مراقب'};
+  set('tb-role-lbl', roleAr[currentRole] || currentRole);
+  const av = document.getElementById('tb-avatar');
+  if (av) { av.textContent = displayName.charAt(0).toUpperCase(); }
+
+  applyPermissions();
+  subscribeToEntries();
+
+  const firstPage = currentPages[0] || 'pg-meters';
+  const btn = document.querySelector(`.sb-item[data-page="${firstPage}"]`);
+  if (btn) showPage(btn);
+
+  const today = new Date().toISOString().split('T')[0];
+  ['m-date','c-date','e-date'].forEach(id => {
+    const el = document.getElementById(id); if(el) el.value = today;
+  });
+  const tel = document.getElementById('m-time');
+  if (tel) tel.value = new Date().toTimeString().slice(0,5);
+
+  const dateStr = new Date().toLocaleDateString('ar-SA',{weekday:'long',year:'numeric',month:'long',day:'numeric'});
+  set('tb-date', dateStr);
+  set('sb-date-lbl', dateStr);
+}
+
+// ══════════════════════════════════════════════
+// PERMISSIONS
+// ══════════════════════════════════════════════
+function applyPermissions() {
+  document.querySelectorAll('.sb-item[data-page]').forEach(btn => {
+    btn.style.display = currentPages.includes(btn.getAttribute('data-page')) ? '' : 'none';
+  });
+  document.querySelectorAll('.export-only').forEach(el => {
+    el.style.display = (currentRole === 'admin' || currentPages.includes('pg-report')) ? '' : 'none';
+  });
+}
+
+function isAllowed(pageId) {
+  return currentPages.includes(pageId);
+}
+
+// ══════════════════════════════════════════════
+// FIRESTORE — REALTIME LISTENER
+// ══════════════════════════════════════════════
+function subscribeToEntries() {
+  if (unsubEntries) unsubEntries();
+  // ترتيب من الأقدم للأحدث في قاعدة البيانات
+  const q = query(collection(db, 'entries'), orderBy('date', 'asc'), orderBy('createdAt', 'asc'));
+  unsubEntries = onSnapshot(q, (snapshot) => {
+    DB_entries = [];
+    snapshot.forEach(doc => {
+      DB_entries.push({ id: doc.id, ...doc.data() });
+    });
+    renderAll();
+  }, (err) => {
+    console.error('Firestore error:', err);
+    // محاولة بدون createdAt إذا فشل الفهرس
+    const q2 = query(collection(db, 'entries'), orderBy('date', 'asc'));
+    unsubEntries = onSnapshot(q2, (snapshot) => {
+      DB_entries = [];
+      snapshot.forEach(doc => DB_entries.push({ id: doc.id, ...doc.data() }));
+      renderAll();
+    });
+  });
+}
+
+// ══════════════════════════════════════════════
+// ADD ENTRIES
+// ══════════════════════════════════════════════
+window.addMeter = async function() {
+  const date   = document.getElementById('m-date').value;
+  const ref    = document.getElementById('m-ref').value.trim();
+  const plate  = document.getElementById('m-plate').value.trim();
+  const meters = parseFloat(document.getElementById('m-meters').value);
+  const time   = document.getElementById('m-time').value;
+  const desc   = document.getElementById('m-desc').value.trim();
+  const notes  = document.getElementById('m-notes').value.trim();
+  if (!date || isNaN(meters) || meters <= 0) { toast('⚠ أدخل التاريخ وعدد الأمتار','err'); return; }
+  const crd = +(meters * METER_PRICE).toFixed(2);
+  const noteFull = [plate?`لوحة: ${plate}`:'', time?`الوقت: ${time}`:'', notes].filter(Boolean).join(' | ');
+  try {
+    await addDoc(collection(db, 'entries'), {
+      date, ref, met: meters, deb: 0, crd,
+      desc: desc || (plate ? `قراءة أمتار — لوحة ${plate}` : 'قراءة أمتار'),
+      notes: noteFull, type: 'meter',
+      shiftId: getCurrentShiftId() || null,
+      createdBy: currentUser.email,
+      createdByName: document.getElementById('tb-username').textContent,
+      createdAt: new Date().toISOString()
+    });
+    clrForm('m'); toast('✅ تم حفظ سند الأمتار','ok');
+  } catch(e) { toast('⚠ خطأ في الحفظ','err'); console.error(e); }
+};
+
+window.addCustody = async function() {
+  const date  = document.getElementById('c-date').value;
+  const ref   = document.getElementById('c-ref').value.trim();
+  const desc  = document.getElementById('c-desc').value.trim();
+  const amt   = parseFloat(document.getElementById('c-amount').value);
+  const notes = document.getElementById('c-notes').value.trim();
+  if (!date || isNaN(amt) || amt <= 0) { toast('⚠ أدخل التاريخ والمبلغ','err'); return; }
+  const isR = window._cType === 'r';
+  try {
+    await addDoc(collection(db, 'entries'), {
+      date, ref, met: 0, deb: isR ? amt : 0, crd: isR ? 0 : amt,
+      desc: desc || (isR ? 'استلام عهدة' : 'تسليم عهدة'),
+      notes, type: isR ? 'custody_r' : 'custody_d',
+      shiftId: getCurrentShiftId() || null,
+      createdBy: currentUser.email,
+      createdByName: document.getElementById('tb-username').textContent,
+      createdAt: new Date().toISOString()
+    });
+    clrForm('c'); toast(isR ? '✅ استلام العهدة' : '✅ تسليم العهدة','ok');
+  } catch(e) { toast('⚠ خطأ في الحفظ','err'); console.error(e); }
+};
+
+window.addExpense = async function() {
+  const date  = document.getElementById('e-date').value;
+  const ref   = document.getElementById('e-ref').value.trim();
+  const desc  = document.getElementById('e-desc').value.trim();
+  const amt   = parseFloat(document.getElementById('e-amount').value);
+  const notes = document.getElementById('e-notes').value.trim();
+  if (!date || isNaN(amt) || amt <= 0) { toast('⚠ أدخل التاريخ والمبلغ','err'); return; }
+  const eType = window._eType || 'fuel';
+  let finalType = eType, typeLabel = EL[eType] || '📦 أخرى';
+  if (eType === 'custom') {
+    const cn = (document.getElementById('e-custom-type').value || '').trim();
+    if (!cn) { toast('⚠ أدخل اسم نوع المصروف','err'); return; }
+    typeLabel = '✏️ ' + cn; finalType = 'custom_' + cn;
+  }
+  try {
+    await addDoc(collection(db, 'entries'), {
+      date, ref, met: 0, deb: 0, crd: amt,
+      desc: desc || typeLabel, notes, type: 'expense', et: finalType, etLabel: typeLabel,
+      shiftId: getCurrentShiftId() || null,
+      createdBy: currentUser.email,
+      createdByName: document.getElementById('tb-username').textContent,
+      createdAt: new Date().toISOString()
+    });
+    clrForm('e'); toast('✅ تم حفظ المصروف','ok');
+  } catch(e) { toast('⚠ خطأ في الحفظ','err'); console.error(e); }
+};
+
+// ══════════════════════════════════════════════
+// DELETE / EDIT
+// ══════════════════════════════════════════════
+window._pendingDelId = null;
+window.confirmDel = function(id) {
+  window._pendingDelId = id;
+  document.getElementById('confirm-mo').classList.add('open');
+};
+document.addEventListener('DOMContentLoaded', () => {
+  const delBtn = document.getElementById('confirm-del-btn');
+  if (delBtn) delBtn.onclick = async function() {
+    if (!window._pendingDelId) return;
+    try {
+      await deleteDoc(doc(db, 'entries', window._pendingDelId));
+      window._pendingDelId = null;
+      closeMo('confirm-mo');
+      toast('✅ تم الحذف','ok');
+    } catch(e) { toast('⚠ خطأ في الحذف','err'); }
+  };
+});
+
+window._editId = null;
+window.openEdit = function(id) {
+  const e = DB_entries.find(x => x.id === id); if (!e) return;
+  window._editId = id;
+  document.getElementById('ed-date').value  = e.date || '';
+  document.getElementById('ed-ref').value   = e.ref  || '';
+  document.getElementById('ed-desc').value  = e.desc || '';
+  document.getElementById('ed-deb').value   = e.deb  || '';
+  document.getElementById('ed-crd').value   = e.crd  || '';
+  document.getElementById('ed-met').value   = e.met  || '';
+  document.getElementById('ed-notes').value = e.notes|| '';
+  document.getElementById('edit-mo').classList.add('open');
+};
+window.saveEdit = async function() {
+  const e = DB_entries.find(x => x.id === window._editId); if (!e) return;
+  try {
+    await updateDoc(doc(db, 'entries', window._editId), {
+      date:  document.getElementById('ed-date').value,
+      ref:   document.getElementById('ed-ref').value,
+      desc:  document.getElementById('ed-desc').value,
+      deb:   parseFloat(document.getElementById('ed-deb').value) || 0,
+      crd:   parseFloat(document.getElementById('ed-crd').value) || 0,
+      met:   parseFloat(document.getElementById('ed-met').value) || 0,
+      notes: document.getElementById('ed-notes').value,
+      updatedBy: currentUser.email,
+      updatedAt: new Date().toISOString()
+    });
+    closeMo('edit-mo'); toast('✅ تم التعديل','ok');
+  } catch(err) { toast('⚠ خطأ في التعديل','err'); }
+};
+
+// ══════════════════════════════════════════════
+// USER MANAGEMENT
+// ══════════════════════════════════════════════
+window.addUser = async function() {
+  const email = (document.getElementById('new-email').value || '').trim();
+  const pass  = (document.getElementById('new-password').value || '').trim();
+  const name  = (document.getElementById('new-name').value || '').trim() || email.split('@')[0];
+  if (!email || !pass) { toast('⚠ أدخل البريد وكلمة المرور','err'); return; }
+  if (pass.length < 6)  { toast('⚠ كلمة المرور 6 أحرف على الأقل','err'); return; }
+
+  // جمع الصلاحيات المختارة
+  const customPages = [];
+  document.querySelectorAll('.perm-check:checked').forEach(cb => {
+    customPages.push(cb.value);
+  });
+  if (customPages.length === 0) { toast('⚠ اختر صلاحية واحدة على الأقل','err'); return; }
+
+  const addBtn = document.getElementById('add-user-btn');
+  addBtn.textContent = 'جاري الإضافة...'; addBtn.disabled = true;
+
+  const currentEmail = currentUser.email;
+  const currentPass  = (document.getElementById('current-pass-for-add')?.value || '').trim();
+
+  try {
+    const cred = await createUserWithEmailAndPassword(auth, email, pass);
+    const newUid = cred.user.uid;
+
+    await setDoc(doc(db, 'users', newUid), {
+      email, displayName: name, role: 'custom',
+      customPages,
+      createdAt: new Date().toISOString(),
+      createdBy: currentUser?.email || ''
+    });
+
+    // إعادة تسجيل دخول المدير
+    if (currentPass) {
+      await signInWithEmailAndPassword(auth, currentEmail, currentPass);
+    }
+
+    document.getElementById('new-email').value = '';
+    document.getElementById('new-password').value = '';
+    document.getElementById('new-name').value = '';
+    if (document.getElementById('current-pass-for-add'))
+      document.getElementById('current-pass-for-add').value = '';
+    // إعادة تعيين بطاقات الصلاحيات
+    document.querySelectorAll('.perm-card').forEach(c => c.classList.remove('selected'));
+    document.querySelectorAll('.perm-check').forEach(cb => cb.checked = false);
+
+    renderUsersList();
+    toast(`✅ تم إضافة المستخدم "${name}"`, 'ok');
+  } catch(e) {
+    console.error(e);
+    if (e.code === 'auth/email-already-in-use') toast('⚠ البريد الإلكتروني مستخدم مسبقاً','err');
+    else toast('⚠ خطأ في الإضافة — أعد تسجيل الدخول','err');
+  }
+  addBtn.textContent = 'إضافة مستخدم'; addBtn.disabled = false;
+};
+
+window.renderUsersList = async function() {
+  const el = document.getElementById('users-list'); if (!el) return;
+  el.innerHTML = '<div style="padding:16px;color:var(--text3);text-align:center;font-size:.82rem">جاري التحميل...</div>';
+  try {
+    const snap = await getDocs(collection(db, 'users'));
+    const users = [];
+    snap.forEach(d => users.push({ id: d.id, ...d.data() }));
+    const pageLabels = {};
+    ALL_PAGES.forEach(p => pageLabels[p.id] = p.label);
+
+    el.innerHTML = users.map(u => {
+      const isMe = u.id === currentUser?.uid;
+      const pages = u.customPages || DEFAULT_PERMS[u.role] || [];
+      const pagesHtml = pages.map(p => `<span style="font-size:.65rem;background:var(--b100);color:var(--b600);border:1px solid var(--b200);border-radius:4px;padding:1px 6px;margin:2px;display:inline-block">${pageLabels[p]||p}</span>`).join('');
+      return `<div class="user-row" style="flex-wrap:wrap;gap:8px;align-items:flex-start">
+        <div class="user-avatar" style="margin-top:4px">${(u.displayName||u.email||'?').charAt(0).toUpperCase()}</div>
+        <div class="user-info" style="flex:1;min-width:150px">
+          <div class="user-name">${u.displayName || u.email} ${isMe?'<span style="font-size:.65rem;color:var(--text3)">(أنت)</span>':''}</div>
+          <div style="font-size:.7rem;color:var(--text3);margin-bottom:4px">${u.email}</div>
+          <div>${pagesHtml}</div>
+        </div>
+        ${!isMe ? `<button class="sg-btn" style="font-size:.72rem;padding:5px 10px;background:var(--red)" onclick="deleteUserConfirm('${u.id}','${u.email}')">حذف</button>` : ''}
+      </div>`;
+    }).join('');
+  } catch(e) {
+    el.innerHTML = '<div style="padding:16px;color:var(--red);text-align:center">خطأ في تحميل المستخدمين</div>';
+  }
+};
+
+window.deleteUserConfirm = async function(uid, email) {
+  if (!confirm(`حذف المستخدم "${email}"؟\nسيفقد صلاحية الدخول للتطبيق.`)) return;
+  try {
+    await deleteDoc(doc(db, 'users', uid));
+    renderUsersList();
+    toast('✅ تم حذف المستخدم','ok');
+  } catch(e) { toast('⚠ خطأ في الحذف','err'); }
+};
+
+// ══════════════════════════════════════════════
+// RENDER
+// ══════════════════════════════════════════════
+function allBalances() {
+  let b = 0, map = {};
+  const sorted = [...DB_entries].sort((a,b) => a.date.localeCompare(b.date));
+  for (const e of sorted) { b += (e.deb||0) - (e.crd||0); map[e.id] = b; }
+  return map;
+}
+
+function getELabel(e) { return e.etLabel || EL[e.et] || '📦 أخرى'; }
+
+const empty = (tb, n) => tb.innerHTML = `<tr><td colspan="${n}" style="padding:28px;color:var(--text3);text-align:center;font-size:.82rem">لا توجد بيانات بعد</td></tr>`;
+const actBtns = (id, canEdit) => canEdit ? `<td class="td-act">
+  <button class="eb" onclick="openEdit('${id}')" title="تعديل">✏️</button>
+  <button onclick="confirmDel('${id}')" title="حذف">🗑</button>
+</td>` : '<td></td>';
+
+function renderAll() { updateSum(); renderMeters(); renderCustody(); renderExpenses(); renderLedger(); }
+
+function updateSum() {
+  let deb=0,crd=0,met=0,invM=0,invE=0,invC=0,totExp=0;
+  DB_entries.forEach(e => {
+    deb+=(e.deb||0);crd+=(e.crd||0);met+=(e.met||0);
+    if(e.type==='meter')invM++;
+    if(e.type==='expense'){invE++;totExp+=(e.crd||0);}
+    if(e.type==='custody_r'||e.type==='custody_d')invC++;
+  });
+  const bal = deb - crd;
+  const dbalEl = document.getElementById('d-bal');
+  if(dbalEl){dbalEl.innerHTML=fEN(bal)+' <span style="font-size:.9rem;opacity:.6">ر.س</span>';dbalEl.className='bh-val'+(bal<0?' neg':'');}
+  set('d-deb',fEN(deb));set('d-crd',fEN(crd));
+  set('d-total-entries',DB_entries.length+' حركة مسجلة');
+  set('d-cnt-m',fENn(invM));set('d-cnt-e',fENn(invE));set('d-cnt-c',fENn(invC));
+  set('d-met-total',fEN(met)+' م إجمالاً');
+  set('d-exp-total',fEN(totExp)+' ر.س إجمالاً');
+  const greet=document.getElementById('dash-greeting');
+  if(greet) greet.textContent = DB_entries.length
+    ? `${DB_entries.length} حركة مسجلة — الرصيد ${fEN(bal)} ر.س`
+    : 'لا توجد بيانات — ابدأ بتسجيل سند أمتار أو حركة عهدة';
+  const rb=document.getElementById('r-bal');
+  if(rb){rb.textContent=fEN(bal);rb.style.color=bal>=0?'var(--green)':'var(--red)';}
+  set('r-rec',fEN(deb));set('r-out',fEN(crd));set('r-met',fENn(met));
+  set('r-inv-m',fENn(invM));set('r-inv-e',fENn(invE));set('r-inv-c',fENn(invC));
+  set('r-cnt',fENn(DB_entries.length));
+  set('sb-badge-m',fENn(invM));set('sb-badge-c',fENn(invC));set('sb-badge-e',fENn(invE));
+  renderBreakdown();renderRecent();renderDashRecent();renderActivityLog();
+}
+
+function renderMeters(){
+  const bals=allBalances();
+  const rows=DB_entries.filter(e=>e.type==='meter');
+  const tb=document.getElementById('m-tbody');
+  set('m-lbl',rows.length+' سجل');
+  if(!tb)return; if(!rows.length){empty(tb,11);return;}
+  const canEdit = currentRole==='admin';
+  tb.innerHTML=rows.map((e,i)=>{
+    const b=bals[e.id];
+    const plate=(e.notes||'').split('|')[0].replace('لوحة:','').trim();
+    return `<tr>
+      <td style="color:var(--text3);font-size:.7rem">${i+1}</td>
+      <td>${fD(e.date)}</td>
+      <td><strong>${e.ref||'—'}</strong></td>
+      <td>${plate||'—'}</td>
+      <td style="text-align:right;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${e.desc}</td>
+      <td style="color:var(--b600);font-weight:700">${(e.met||0)}م</td>
+      <td class="td-crd">${fEN(e.crd)}</td>
+      <td class="${bCls(b)}">${fEN(b)}</td>
+      <td style="font-size:.68rem;color:var(--text3)">${e.createdByName||e.createdBy||'—'}</td>
+      <td style="font-size:.68rem;color:var(--text3)">${e.notes||'—'}</td>
+      ${actBtns(e.id,canEdit)}
+    </tr>`;
+  }).join('');
+}
+
+function renderCustody(){
+  const bals=allBalances();
+  const rows=DB_entries.filter(e=>e.type==='custody_r'||e.type==='custody_d');
+  const tb=document.getElementById('c-tbody');
+  set('c-lbl',rows.length+' سجل');
+  if(!tb)return; if(!rows.length){empty(tb,10);return;}
+  const canEdit=currentRole==='admin';
+  tb.innerHTML=rows.map((e,i)=>{
+    const b=bals[e.id];const isR=e.type==='custody_r';
+    const badge=isR?'<span class="badge badge-in">📥 استلام</span>':'<span class="badge badge-out">📤 تسليم</span>';
+    return `<tr>
+      <td style="color:var(--text3);font-size:.7rem">${i+1}</td>
+      <td>${fD(e.date)}</td>
+      <td><strong>${e.ref||'—'}</strong></td>
+      <td style="text-align:right">${e.desc}</td>
+      <td>${badge}</td>
+      <td class="td-deb">${e.deb?fEN(e.deb):''}</td>
+      <td class="td-crd">${e.crd?fEN(e.crd):''}</td>
+      <td class="${bCls(b)}">${fEN(b)}</td>
+      <td style="font-size:.68rem;color:var(--text3)">${e.createdByName||'—'}</td>
+      ${actBtns(e.id,canEdit)}
+    </tr>`;
+  }).join('');
+}
+
+function renderExpenses(){
+  const bals=allBalances();
+  const rows=DB_entries.filter(e=>e.type==='expense');
+  const tb=document.getElementById('e-tbody');
+  set('e-lbl',rows.length+' سجل');
+  if(!tb)return; if(!rows.length){empty(tb,9);return;}
+  const canEdit=currentRole==='admin';
+  tb.innerHTML=rows.map((e,i)=>{
+    const b=bals[e.id];
+    return `<tr>
+      <td style="color:var(--text3);font-size:.7rem">${i+1}</td>
+      <td>${fD(e.date)}</td>
+      <td><strong>${e.ref||'—'}</strong></td>
+      <td><span class="badge badge-exp">${getELabel(e)}</span></td>
+      <td style="text-align:right">${e.desc}</td>
+      <td class="td-crd">${fEN(e.crd)}</td>
+      <td class="${bCls(b)}">${fEN(b)}</td>
+      <td style="font-size:.68rem;color:var(--text3)">${e.createdByName||'—'}</td>
+      ${actBtns(e.id,canEdit)}
+    </tr>`;
+  }).join('');
+}
+
+function renderLedger(){
+  const bals=allBalances();
+  const search=(document.getElementById('l-search')?.value||'').toLowerCase();
+  const ftype=document.getElementById('l-type')?.value||'all';
+  const from=document.getElementById('l-from')?.value||'';
+  const to=document.getElementById('l-to')?.value||'';
+  const rows=DB_entries.filter(e=>{
+    if(ftype==='meter'&&e.type!=='meter')return false;
+    if(ftype==='expense'&&e.type!=='expense')return false;
+    if(ftype==='custody'&&e.type!=='custody_r'&&e.type!=='custody_d')return false;
+    if(from&&e.date<from)return false;if(to&&e.date>to)return false;
+    if(search&&![(e.desc||''),(e.ref||''),(e.notes||''),(e.createdByName||'')].join(' ').toLowerCase().includes(search))return false;
+    return true;
+  });
+  const tb=document.getElementById('l-tbody');
+  set('l-lbl',`${rows.length} / ${DB_entries.length} حركة`);
+  if(!tb)return; if(!rows.length){empty(tb,11);return;}
+  tb.innerHTML=rows.map((e,i)=>{
+    const b=bals[e.id];
+    const bCl=e.type==='meter'?'badge-meter':e.type==='expense'?'badge-exp':e.type==='custody_r'?'badge-in':'badge-out';
+    return `<tr>
+      <td style="color:var(--text3);font-size:.7rem">${i+1}</td>
+      <td>${fD(e.date)}</td>
+      <td><strong>${e.ref||'—'}</strong></td>
+      <td><span class="badge ${bCl}">${TL[e.type]||e.type}</span></td>
+      <td style="text-align:right;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${e.desc}</td>
+      <td style="color:var(--b600);font-weight:700">${e.met?e.met+'م':'—'}</td>
+      <td class="td-deb">${e.deb?fEN(e.deb):''}</td>
+      <td class="td-crd">${e.crd?fEN(e.crd):''}</td>
+      <td class="${bCls(b)}">${fEN(b)}</td>
+      <td style="font-size:.68rem;color:var(--b500);font-weight:700">${e.createdByName||e.createdBy||'—'}</td>
+      <td style="font-size:.68rem;color:var(--text3)">${e.notes||'—'}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderBreakdown(){
+  const map={};
+  DB_entries.filter(e=>e.type==='expense').forEach(e=>{const k=getELabel(e);map[k]=(map[k]||0)+(e.crd||0);});
+  const el=document.getElementById('r-breakdown');if(!el)return;
+  if(!Object.keys(map).length){el.innerHTML='<p style="color:var(--text3);text-align:center;padding:14px">لا توجد مصروفات بعد</p>';return;}
+  const total=Object.values(map).reduce((s,v)=>s+v,0);
+  el.innerHTML=Object.entries(map).sort((a,b)=>b[1]-a[1]).map(([k,v])=>{
+    const pct=total?Math.round(v/total*100):0;
+    return `<div class="brow">
+      <div class="brow-top"><span class="brow-label">${k}</span><span class="brow-val">${fEN(v)} ر.س (${pct}%)</span></div>
+      <div class="brow-bar-bg"><div class="brow-bar" style="width:${pct}%"></div></div>
+    </div>`;
+  }).join('');
+}
+
+function renderRecent(){
+  const tb=document.getElementById('r-recent');if(!tb)return;
+  const bals=allBalances();
+  const recent=[...DB_entries].reverse().slice(0,10);
+  if(!recent.length){empty(tb,7);return;}
+  tb.innerHTML=recent.map(e=>{
+    const b=bals[e.id];
+    const bCl=e.type==='meter'?'badge-meter':e.type==='expense'?'badge-exp':e.type==='custody_r'?'badge-in':'badge-out';
+    return `<tr>
+      <td>${fD(e.date)}</td>
+      <td><span class="badge ${bCl}">${TL[e.type]||e.type}</span></td>
+      <td style="text-align:right">${e.desc}</td>
+      <td style="color:var(--b500);font-weight:700;font-size:.75rem">${e.createdByName||'—'}</td>
+      <td class="td-deb">${e.deb?fEN(e.deb):''}</td>
+      <td class="td-crd">${e.crd?fEN(e.crd):''}</td>
+      <td class="${bCls(b)}">${fEN(b)}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderDashRecent(){
+  const tb=document.getElementById('d-recent');if(!tb)return;
+  const bals=allBalances();
+  const recent=[...DB_entries].reverse().slice(0,6);
+  set('d-recent-count',`آخر ${Math.min(6,recent.length)} حركة`);
+  if(!recent.length){empty(tb,6);return;}
+  tb.innerHTML=recent.map(e=>{
+    const b=bals[e.id];
+    const bCl=e.type==='meter'?'badge-meter':e.type==='expense'?'badge-exp':e.type==='custody_r'?'badge-in':'badge-out';
+    return `<tr>
+      <td>${fD(e.date)}</td>
+      <td><span class="badge ${bCl}">${TL[e.type]||e.type}</span></td>
+      <td style="text-align:right;max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${e.desc}</td>
+      <td style="color:var(--b500);font-size:.72rem;font-weight:700">${e.createdByName||'—'}</td>
+      <td class="td-crd">${e.crd?fEN(e.crd):''}</td>
+      <td class="${bCls(b)}">${fEN(b)}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderActivityLog(){
+  // تقرير نشاط كل مستخدم في قسم التقارير
+  const el=document.getElementById('r-activity');if(!el)return;
+  const map={};
+  DB_entries.forEach(e=>{
+    const k=e.createdByName||e.createdBy||'غير معروف';
+    if(!map[k])map[k]={name:k,count:0,deb:0,crd:0,meters:0};
+    map[k].count++; map[k].deb+=(e.deb||0); map[k].crd+=(e.crd||0); map[k].meters+=(e.met||0);
+  });
+  const rows=Object.values(map).sort((a,b)=>b.count-a.count);
+  if(!rows.length){el.innerHTML='<p style="color:var(--text3);text-align:center;padding:14px">لا توجد بيانات</p>';return;}
+  el.innerHTML=`<div class="scroll-x"><table style="min-width:400px">
+    <thead><tr><th>المستخدم</th><th>عدد الحركات</th><th>الوارد</th><th>الصادر</th><th>الأمتار</th></tr></thead>
+    <tbody>${rows.map(r=>`<tr>
+      <td style="font-weight:700;color:var(--b600)">${r.name}</td>
+      <td>${fENn(r.count)}</td>
+      <td class="td-deb">${r.deb?fEN(r.deb):''}</td>
+      <td class="td-crd">${r.crd?fEN(r.crd):''}</td>
+      <td style="color:var(--b600);font-weight:700">${r.meters?r.meters+'م':''}</td>
+    </tr>`).join('')}</tbody>
+  </table></div>`;
+}
+
+// ══════════════════════════════════════════════
+// EXPORTS
+// ══════════════════════════════════════════════
+window.exportExcel = function() {
+  if(!DB_entries.length){toast('⚠ لا توجد بيانات','err');return;}
+  const bals=allBalances();
+  let totD=0,totC=0,totM=0;
+  DB_entries.forEach(e=>{totD+=(e.deb||0);totC+=(e.crd||0);totM+=(e.met||0);});
+  const bal=totD-totC;
+  const ws=XLSX.utils.aoa_to_sheet([]);ws['!rightToLeft']=true;
+  const cen={horizontal:'center',vertical:'center',readingOrder:2};const rit={horizontal:'right',vertical:'center',readingOrder:2};
+  function med(){return{top:{style:'medium',color:{rgb:'FF0A1628'}},bottom:{style:'medium',color:{rgb:'FF0A1628'}},left:{style:'medium',color:{rgb:'FF0A1628'}},right:{style:'medium',color:{rgb:'FF0A1628'}}};}
+  function thin(){return{top:{style:'thin',color:{rgb:'FFDDE8FF'}},bottom:{style:'thin',color:{rgb:'FFDDE8FF'}},left:{style:'thin',color:{rgb:'FFDDE8FF'}},right:{style:'thin',color:{rgb:'FFDDE8FF'}}};}
+  const S={
+    title:{font:{bold:true,sz:13,color:{rgb:'FFFFFFFF'}},fill:{fgColor:{rgb:'FF0A1628'}},alignment:cen,border:med()},
+    hdr:  {font:{bold:true,sz:10,color:{rgb:'FFFFFFFF'}},fill:{fgColor:{rgb:'FF1A3A6B'}},alignment:cen,border:med()},
+    rowW: {font:{sz:10},alignment:cen,border:thin()},
+    rowA: {font:{sz:10},fill:{fgColor:{rgb:'FFF0F5FF'}},alignment:cen,border:thin()},
+    rowWR:{font:{sz:10},alignment:rit,border:thin()},
+    rowAR:{font:{sz:10},fill:{fgColor:{rgb:'FFF0F5FF'}},alignment:rit,border:thin()},
+    deb:  {font:{bold:true,sz:10,color:{rgb:'FF15803D'}},fill:{fgColor:{rgb:'FFDCFCE7'}},alignment:cen,border:thin()},
+    crd:  {font:{bold:true,sz:10,color:{rgb:'FFB91C1C'}},fill:{fgColor:{rgb:'FFFEE2E2'}},alignment:cen,border:thin()},
+    balP: {font:{bold:true,sz:10,color:{rgb:'FF15803D'}},fill:{fgColor:{rgb:'FFDCFCE7'}},alignment:cen,border:thin()},
+    balN: {font:{bold:true,sz:10,color:{rgb:'FFB91C1C'}},fill:{fgColor:{rgb:'FFFEE2E2'}},alignment:cen,border:thin()},
+    tot:  {font:{bold:true,sz:11,color:{rgb:'FFFFFFFF'}},fill:{fgColor:{rgb:'FF0A1628'}},alignment:cen,border:med()},
+  };
+  const hdrs=['#','التاريخ','السند','النوع','البيان','أمتار','وارد','صادر','الرصيد','بواسطة','ملاحظات'];
+  XLSX.utils.sheet_add_aoa(ws,[['نظام العهدة — سجل الحركات الكاملة','','','','','','','','','','']],{origin:'A1'});
+  XLSX.utils.sheet_add_aoa(ws,[hdrs],{origin:'A2'});
+  ws['A1'].s=S.title;'ABCDEFGHIJK'.split('').forEach(c=>{if(ws[c+'1'])ws[c+'1'].s=S.title;if(ws[c+'2'])ws[c+'2'].s=S.hdr;});
+  DB_entries.forEach((e,i)=>{
+    const r=i+3;const b=bals[e.id]||0;const alt=i%2!==0;
+    const cs=alt?S.rowA:S.rowW;const csr=alt?S.rowAR:S.rowWR;
+    const eLabel=e.type==='expense'?(e.etLabel||EL[e.et]||'أخرى'):(TL[e.type]||e.type);
+    XLSX.utils.sheet_add_aoa(ws,[[i+1,e.date||'',e.ref||'',eLabel,e.desc||'',(e.met||0)||'',e.deb||0,e.crd||0,b,e.createdByName||'',e.notes||'']],{origin:`A${r}`});
+    ws[`A${r}`].s=cs;ws[`B${r}`].s=cs;ws[`C${r}`].s={...cs,font:{...cs.font,bold:true}};
+    ws[`D${r}`].s=cs;ws[`E${r}`].s=csr;ws[`F${r}`].s={...cs,font:{...cs.font,color:{rgb:'FF1D4ED8'}}};
+    if(e.deb){ws[`G${r}`].s=S.deb;ws[`G${r}`].z='#,##0.00';}else{ws[`G${r}`].s=cs;ws[`G${r}`].z='#,##0.00';}
+    if(e.crd){ws[`H${r}`].s=S.crd;ws[`H${r}`].z='#,##0.00';}else{ws[`H${r}`].s=cs;ws[`H${r}`].z='#,##0.00';}
+    ws[`I${r}`].s=b>=0?S.balP:S.balN;ws[`I${r}`].z='#,##0.00';
+    ws[`J${r}`].s={...cs,font:{...cs.font,color:{rgb:'FF1D4ED8'}}};ws[`K${r}`].s=csr;
+  });
+  const totR=DB_entries.length+3;
+  XLSX.utils.sheet_add_aoa(ws,[['الإجمالي','','','','',totM,totD,totC,bal,'','']],{origin:`A${totR}`});
+  ['A','B','C','D','E'].forEach(c=>{const k=c+totR;if(ws[k])ws[k].s=S.tot;});
+  ws[`F${totR}`].s=S.tot;ws[`G${totR}`].s=S.tot;ws[`G${totR}`].z='#,##0.00';ws[`H${totR}`].s=S.tot;ws[`H${totR}`].z='#,##0.00';ws[`I${totR}`].s=S.tot;ws[`I${totR}`].z='#,##0.00';
+  ws['!merges']=[{s:{r:0,c:0},e:{r:0,c:10}},{s:{r:totR-1,c:0},e:{r:totR-1,c:4}}];
+  ws['!cols']=[{wch:5},{wch:12},{wch:12},{wch:16},{wch:30},{wch:9},{wch:13},{wch:13},{wch:13},{wch:14},{wch:20}];
+  ws['!freeze']={xSplit:0,ySplit:2,topLeftCell:'A3',activePane:'bottomLeft',state:'frozen'};
+  ws['!rightToLeft']=true;
+  const wb=XLSX.utils.book_new();if(!wb.Workbook)wb.Workbook={};if(!wb.Workbook.Views)wb.Workbook.Views=[{}];wb.Workbook.Views[0].RTL=true;
+  XLSX.utils.book_append_sheet(wb,ws,'الحركات');
+  XLSX.writeFile(wb,`عهدة_${new Date().toISOString().split('T')[0]}.xlsx`);
+  toast('✅ تم تصدير Excel','ok');
+};
+
+window.exportPDF = function() {
+  if(!DB_entries.length){toast('⚠ لا توجد بيانات','err');return;}
+  const bals=allBalances();
+  let totD=0,totC=0,totM=0;
+  DB_entries.forEach(e=>{totD+=(e.deb||0);totC+=(e.crd||0);totM+=(e.met||0);});
+  const bal=totD-totC;
+  const rows=DB_entries.map((e,i)=>`<tr>
+    <td>${i+1}</td><td>${fD(e.date)}</td><td>${e.ref||'—'}</td>
+    <td>${e.type==='expense'?(e.etLabel||EL[e.et]||'أخرى'):(TL[e.type]||e.type)}</td>
+    <td style="text-align:right">${e.desc||''}</td>
+    <td style="color:#1d4ed8;font-weight:700">${e.met?e.met+'م':'—'}</td>
+    <td style="color:#15803d;font-weight:700">${e.deb?fEN(e.deb):''}</td>
+    <td style="color:#b91c1c;font-weight:700">${e.crd?fEN(e.crd):''}</td>
+    <td style="font-weight:800;color:${(bals[e.id]||0)>=0?'#15803d':'#b91c1c'}">${fEN(bals[e.id]||0)}</td>
+    <td style="color:#1d4ed8;font-size:8px">${e.createdByName||'—'}</td>
+  </tr>`).join('');
+  const html=`<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8">
+  <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;700;900&display=swap" rel="stylesheet">
+  <style>body{font-family:'Tajawal',sans-serif;direction:rtl;padding:16px;color:#0f172a;font-size:9px}
+  h2{text-align:center;background:#0a1628;color:#fff;padding:12px;border-radius:8px;margin-bottom:8px;font-size:14px}
+  .meta{text-align:center;color:#64748b;margin-bottom:8px;font-size:8px}
+  .sum{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px}
+  .sc{background:#f0f5ff;border:1px solid #dde8ff;border-radius:6px;padding:7px;text-align:center}
+  .sc .sv{font-size:13px;font-weight:900}.sc .sl{font-size:8px;color:#64748b;margin-bottom:2px}
+  table{width:100%;border-collapse:collapse;font-size:8px}
+  th{background:#0f2040;color:#fff;padding:5px;text-align:center}
+  td{padding:3px 4px;border-bottom:1px solid #e2e8f0;text-align:center}
+  tr:nth-child(even){background:#f0f5ff}
+  @media print{@page{size:A4 landscape;margin:10mm}}</style></head><body>
+  <h2>🏦 نظام العهدة — التقرير الشامل</h2>
+  <div class="meta">${new Date().toLocaleDateString('ar-SA',{weekday:'long',year:'numeric',month:'long',day:'numeric'})}</div>
+  <div class="sum">
+    <div class="sc"><div class="sl">الرصيد</div><div class="sv" style="color:${bal>=0?'#15803d':'#b91c1c'}">${fEN(bal)}</div></div>
+    <div class="sc"><div class="sl">الوارد</div><div class="sv" style="color:#15803d">${fEN(totD)}</div></div>
+    <div class="sc"><div class="sl">الصادر</div><div class="sv" style="color:#b91c1c">${fEN(totC)}</div></div>
+    <div class="sc"><div class="sl">الأمتار</div><div class="sv" style="color:#1d4ed8">${totM}م</div></div>
+  </div>
+  <table><thead><tr><th>#</th><th>التاريخ</th><th>السند</th><th>النوع</th><th>البيان</th><th>أمتار</th><th>وارد</th><th>صادر</th><th>الرصيد</th><th>بواسطة</th></tr></thead>
+  <tbody>${rows}</tbody></table>
+  <script>window.onload=()=>{window.print();}<\/script></body></html>`;
+  const win=window.open('','_blank');win.document.write(html);win.document.close();
+  toast('🖨 جاري الطباعة...','ok');
+};
+
+// ══════════════════════════════════════════════
+// UI HELPERS
+// ══════════════════════════════════════════════
+window._cType = 'r';
+window._eType = 'fuel';
+
+window.showPage = function(btn) {
+  const pid = btn.getAttribute('data-page');
+  if (currentUser && !isAllowed(pid)) { toast('⛔ ليس لديك صلاحية لهذا القسم','err'); return; }
+  document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
+  document.querySelectorAll('.sb-item').forEach(t=>t.classList.remove('active'));
+  document.getElementById(pid).classList.add('active');
+  btn.classList.add('active');
+  set('pg-title', PAGE_TITLES[pid]||'');
+  if(pid==='pg-report')updateSum();
+  if(pid==='pg-ledger')renderLedger();
+  if(pid==='pg-users')renderUsersList();
+  if(pid==='pg-shifts')openShiftsPage();
+  if(pid==='pg-dash')updateSum();
+  if(window.innerWidth<=768)closeSidebar();
+};
+
+window.navTo = function(pid) {
+  const btn=document.querySelector(`.sb-item[data-page="${pid}"]`);
+  if(btn)showPage(btn);
+};
+
+window.setCType = function(t) {
+  window._cType = t;
+  document.getElementById('ct-rec').className='ctype'+(t==='r'?' act-r':'');
+  document.getElementById('ct-del').className='ctype'+(t==='d'?' act-d':'');
+  const btn=document.getElementById('c-savebtn');
+  if(t==='r'){btn.textContent='📥 حفظ';btn.className='btn btn-green';}
+  else{btn.textContent='📤 حفظ';btn.className='btn btn-red';}
+};
+
+window.setEType = function(t,el) {
+  window._eType=t;
+  document.querySelectorAll('.etype').forEach(b=>b.classList.remove('act'));el.classList.add('act');
+  const wrap=document.getElementById('custom-type-wrap');if(wrap)wrap.style.display=t==='custom'?'block':'none';
+};
+
+window.calcFromMeters = function() {
+  const m=parseFloat(document.getElementById('m-meters').value)||0;
+  const amt=+(m*METER_PRICE).toFixed(2);
+  document.getElementById('m-amount').value=amt>0?amt:'';
+  document.getElementById('m-hint').innerHTML=`${m} × ${METER_PRICE} = <strong>${fEN(amt)} ر.س</strong>`;
+  document.getElementById('m-hint2').textContent=amt>0?`المبلغ = ${fEN(amt)} ر.س`:'أدخل المبلغ لحساب الأمتار';
+};
+
+window.calcFromAmount = function() {
+  const amt=parseFloat(document.getElementById('m-amount').value)||0;
+  const m=amt>0?+(amt/METER_PRICE).toFixed(2):0;
+  document.getElementById('m-meters').value=m>0?m:'';
+  document.getElementById('m-hint').innerHTML=m>0?`${m} × ${METER_PRICE} = <strong>${fEN(amt)} ر.س</strong>`:`0 × ${METER_PRICE} = <strong>0.00 ر.س</strong>`;
+  document.getElementById('m-hint2').textContent=m>0?`عدد الأمتار = ${m} م`:'أدخل المبلغ لحساب الأمتار';
+};
+
+window.clrForm = function(p) {
+  const today=new Date().toISOString().split('T')[0];
+  const fields={m:['m-ref','m-plate','m-meters','m-amount','m-desc','m-notes'],c:['c-ref','c-desc','c-amount','c-notes'],e:['e-ref','e-desc','e-amount','e-notes','e-custom-type']};
+  (fields[p]||[]).forEach(id=>{const el=document.getElementById(id);if(el)el.value='';});
+  if(p==='m'){document.getElementById('m-date').value=today;document.getElementById('m-hint').innerHTML=`0 × ${METER_PRICE} = <strong>0.00 ر.س</strong>`;document.getElementById('m-hint2').textContent='أدخل المبلغ لحساب الأمتار';}
+  if(p==='c')document.getElementById('c-date').value=today;
+  if(p==='e'){document.getElementById('e-date').value=today;const w=document.getElementById('custom-type-wrap');if(w)w.style.display='none';}
+};
+
+window.closeMo = function(id) {
+  document.getElementById(id).classList.remove('open');
+  if(id==='edit-mo')window._editId=null;
+  if(id==='confirm-mo')window._pendingDelId=null;
+};
+
+window.toast = function(msg,type='') {
+  const el=document.getElementById('toast-el');el.textContent=msg;el.className='toast show'+(type?' '+type:'');
+  clearTimeout(window._toastT);window._toastT=setTimeout(()=>el.classList.remove('show'),3200);
+};
+
+// ══════════════════════════════════════════════
+// SHIFTS SYSTEM — نظام الورديات
+// ══════════════════════════════════════════════
+let activeShift = null;
+let unsubShift  = null;
+
+// تحقق إذا كان للمستخدم صلاحية الورديات
+function canUseShifts() {
+  return currentPages.includes('pg-shifts');
+}
+
+// فتح صفحة الورديات حسب الدور
+window.openShiftsPage = function() {
+  const adminPanel   = document.getElementById('shift-admin-panel');
+  const employeePanel= document.getElementById('shift-employee-panel');
+  if (currentRole === 'admin') {
+    if(adminPanel)   adminPanel.style.display   = 'block';
+    if(employeePanel)employeePanel.style.display = 'none';
+    loadAllShifts();
+  } else {
+    if(adminPanel)   adminPanel.style.display   = 'none';
+    if(employeePanel)employeePanel.style.display = 'block';
+    loadMyActiveShift();
+  }
+};
+
+// بدء وردية جديدة
+window.startShift = async function() {
+  // تحقق أن لا توجد وردية نشطة
+  const q = query(collection(db,'shifts'),
+    where('userId','==',currentUser.uid),
+    where('status','==','open'));
+  const snap = await getDocs(q);
+  if (!snap.empty) { toast('⚠ لديك وردية مفتوحة بالفعل','err'); return; }
+
+  try {
+    const shiftRef = await addDoc(collection(db,'shifts'), {
+      userId:      currentUser.uid,
+      userName:    document.getElementById('tb-username').textContent,
+      userEmail:   currentUser.email,
+      status:      'open',
+      startTime:   new Date().toISOString(),
+      endTime:     null,
+      entriesCount:0,
+      totalMeters: 0,
+      totalExpenses:0,
+    });
+    activeShift = { id: shiftRef.id };
+    toast('✅ تم فتح وردية جديدة','ok');
+    loadMyActiveShift();
+  } catch(e){ toast('⚠ خطأ في فتح الوردية','err'); console.error(e); }
+};
+
+// إقفال الوردية
+window.closeShift = async function(shiftId) {
+  if (!confirm('هل تريد إقفال الوردية الحالية؟\nلن تستطيع تعديل بياناتها بعد الإقفال.')) return;
+  try {
+    // جمع حركات هذه الوردية
+    const q = query(collection(db,'entries'),
+      where('shiftId','==',shiftId));
+    const snap = await getDocs(q);
+    let meters=0,expenses=0,count=0;
+    snap.forEach(d=>{ const e=d.data(); meters+=(e.met||0); expenses+=(e.crd||0); count++; });
+
+    await updateDoc(doc(db,'shifts',shiftId),{
+      status:   'closed',
+      endTime:  new Date().toISOString(),
+      entriesCount: count,
+      totalMeters:  meters,
+      totalExpenses:expenses,
+    });
+    activeShift = null;
+    toast('✅ تم إقفال الوردية','ok');
+    loadMyActiveShift();
+    if(currentRole==='admin') loadAllShifts();
+  } catch(e){ toast('⚠ خطأ في إقفال الوردية','err'); console.error(e); }
+};
+
+// تحميل وردية الموظف النشطة
+async function loadMyActiveShift() {
+  const body  = document.getElementById('shift-card-body');
+  const title = document.getElementById('shift-card-title');
+  if(!body) return;
+  try {
+    const q = query(collection(db,'shifts'),
+      where('userId','==',currentUser.uid),
+      where('status','==','open'));
+    const snap = await getDocs(q);
+    if (snap.empty) {
+      activeShift = null;
+      if(title) title.textContent = 'الوردية الحالية';
+      body.innerHTML = `
+        <div style="text-align:center;padding:24px">
+          <div style="font-size:3rem;margin-bottom:10px">💤</div>
+          <p style="color:var(--text3);margin-bottom:18px;font-size:.9rem">لا توجد وردية نشطة حالياً</p>
+          <button class="btn btn-blue" onclick="startShift()" style="max-width:220px">▶ بدء وردية جديدة</button>
+        </div>`;
+    } else {
+      const shiftDoc = snap.docs[0];
+      const shift = { id: shiftDoc.id, ...shiftDoc.data() };
+      activeShift = shift;
+
+      // جمع حركات الوردية
+      const eq = query(collection(db,'entries'), where('shiftId','==',shift.id));
+      const esnap = await getDocs(eq);
+      let meters=0,expenses=0,count=0;
+      esnap.forEach(d=>{ const e=d.data(); meters+=(e.met||0); expenses+=(e.crd||0); count++; });
+
+      const start = new Date(shift.startTime);
+      const now   = new Date();
+      const diff  = Math.floor((now-start)/60000);
+      const hrs   = Math.floor(diff/60), mins = diff%60;
+      const dur   = `${hrs}س ${mins}د`;
+
+      if(title) title.textContent = `وردية نشطة — ${shift.userName}`;
+      body.innerHTML = `
+        <div class="active-shift-hero">
+          <div class="ash-label">وردية نشطة منذ</div>
+          <div class="ash-time">⏱ ${dur}</div>
+          <div class="ash-entries">${count} حركة — ${meters} م — ${(expenses).toLocaleString('en-US',{minimumFractionDigits:2})} ر.س</div>
+        </div>
+        <div class="shift-stats">
+          <div class="shift-stat">
+            <span class="ss-val" style="color:var(--b600)">${meters}</span>
+            <span class="ss-lbl">إجمالي الأمتار</span>
+          </div>
+          <div class="shift-stat">
+            <span class="ss-val" style="color:var(--red)">${(expenses).toLocaleString('en-US',{minimumFractionDigits:2})}</span>
+            <span class="ss-lbl">إجمالي المصروفات</span>
+          </div>
+          <div class="shift-stat">
+            <span class="ss-val">${count}</span>
+            <span class="ss-lbl">عدد الحركات</span>
+          </div>
+        </div>
+        <div class="shift-actions" style="margin-top:14px">
+          <button class="shift-btn close" onclick="closeShift('${shift.id}')">🔒 إقفال الوردية</button>
+          <button class="shift-btn pdf" onclick="exportShiftPDF('${shift.id}')">🖨 تصدير PDF</button>
+        </div>`;
+    }
+  } catch(e){ console.error('loadMyActiveShift:',e); }
+}
+
+// تحميل كل الورديات (للمدير)
+async function loadAllShifts() {
+  const el = document.getElementById('shifts-list');
+  const cnt= document.getElementById('shifts-count');
+  if(!el) return;
+  el.innerHTML = '<div style="padding:14px;color:var(--text3);text-align:center">جاري التحميل...</div>';
+  try {
+    const snap = await getDocs(query(collection(db,'shifts'), orderBy('startTime','desc')));
+    const shifts = [];
+    snap.forEach(d => shifts.push({ id: d.id, ...d.data() }));
+    if(cnt) cnt.textContent = shifts.length + ' وردية';
+
+    if(!shifts.length){
+      el.innerHTML='<div style="padding:28px;text-align:center;color:var(--text3)">لا توجد ورديات بعد</div>';
+      return;
+    }
+
+    el.innerHTML = shifts.map(s => {
+      const start = new Date(s.startTime);
+      const end   = s.endTime ? new Date(s.endTime) : null;
+      const dur   = end ? (() => {
+        const diff=Math.floor((end-start)/60000);
+        return `${Math.floor(diff/60)}س ${diff%60}د`;
+      })() : 'نشطة الآن';
+      const fDate = d => d.toLocaleDateString('ar-SA',{year:'numeric',month:'short',day:'numeric'});
+      const fTime = d => d.toLocaleTimeString('ar-SA',{hour:'2-digit',minute:'2-digit'});
+
+      return `<div class="shift-card">
+        <div class="shift-card-head">
+          <div class="shift-card-info">
+            <h4>👤 ${s.userName||s.userEmail}</h4>
+            <span>📅 ${fDate(start)} — ${fTime(start)} ${end?'← '+fTime(end):''}</span>
+          </div>
+          <span class="shift-status ${s.status==='open'?'open':'closed'}">${s.status==='open'?'🟢 نشطة':'🔵 مقفلة'}</span>
+        </div>
+        <div class="shift-stats">
+          <div class="shift-stat">
+            <span class="ss-val" style="color:var(--b600)">${(s.totalMeters||0).toLocaleString('en-US')}</span>
+            <span class="ss-lbl">الأمتار (م)</span>
+          </div>
+          <div class="shift-stat">
+            <span class="ss-val" style="color:var(--red)">${(s.totalExpenses||0).toLocaleString('en-US',{minimumFractionDigits:2})}</span>
+            <span class="ss-lbl">المصروفات</span>
+          </div>
+          <div class="shift-stat">
+            <span class="ss-val">${s.entriesCount||0}</span>
+            <span class="ss-lbl">الحركات</span>
+          </div>
+        </div>
+        <div style="font-size:.72rem;color:var(--text3);margin-top:8px">⏱ مدة الوردية: ${dur}</div>
+        <div class="shift-actions">
+          <button class="shift-btn view" onclick="viewShiftDetails('${s.id}')">🔍 عرض التفاصيل</button>
+          <button class="shift-btn pdf"  onclick="exportShiftPDF('${s.id}')">🖨 PDF</button>
+          ${s.status==='open'?`<button class="shift-btn close" onclick="closeShift('${s.id}')">🔒 إقفال</button>`:''}
+          <button class="shift-btn delete" onclick="deleteShift('${s.id}')">🗑 حذف</button>
+        </div>
+      </div>`;
+    }).join('');
+  } catch(e){
+    el.innerHTML='<div style="padding:14px;color:var(--red);text-align:center">خطأ في تحميل الورديات</div>';
+    console.error(e);
+  }
+}
+
+// حذف وردية (مدير فقط)
+window.deleteShift = async function(shiftId) {
+  if (currentRole !== 'admin') { toast('⛔ للمدير فقط','err'); return; }
+  if (!confirm('حذف هذه الوردية نهائياً؟')) return;
+  try {
+    await deleteDoc(doc(db,'shifts',shiftId));
+    toast('✅ تم حذف الوردية','ok');
+    loadAllShifts();
+  } catch(e){ toast('⚠ خطأ','err'); }
+};
+
+// عرض تفاصيل وردية
+window.viewShiftDetails = async function(shiftId) {
+  try {
+    const shiftDoc = await getDoc(doc(db,'shifts',shiftId));
+    if(!shiftDoc.exists()){ toast('⚠ الوردية غير موجودة','err'); return; }
+    const s = { id:shiftDoc.id, ...shiftDoc.data() };
+
+    // جلب حركات الوردية
+    const snap = await getDocs(query(collection(db,'entries'), where('shiftId','==',shiftId)));
+    const entries = [];
+    snap.forEach(d => entries.push({ id:d.id, ...d.data() }));
+    entries.sort((a,b) => a.date.localeCompare(b.date));
+
+    const TL2={meter:'📏 أمتار',custody_r:'📥 استلام',custody_d:'📤 تسليم',expense:'💸 مصروف'};
+    const fEN2=n=>(n||0).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+    const fDate=d=>new Date(d).toLocaleDateString('ar-SA',{year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
+
+    const rows=entries.map((e,i)=>`<tr>
+      <td>${i+1}</td>
+      <td>${fDate(e.createdAt||e.date)}</td>
+      <td>${TL2[e.type]||e.type}</td>
+      <td style="text-align:right">${e.desc||''}</td>
+      <td style="color:#1d4ed8;font-weight:700">${e.met?e.met+'م':'—'}</td>
+      <td style="color:#15803d;font-weight:700">${e.deb?fEN2(e.deb):''}</td>
+      <td style="color:#b91c1c;font-weight:700">${e.crd?fEN2(e.crd):''}</td>
+    </tr>`).join('');
+
+    const html=`<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8">
+    <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;700;900&display=swap" rel="stylesheet">
+    <style>
+      body{font-family:'Tajawal',sans-serif;direction:rtl;padding:20px;color:#0f172a;font-size:10px}
+      h2{text-align:center;background:#0a1628;color:#fff;padding:12px;border-radius:8px;margin-bottom:8px;font-size:14px}
+      .info{background:#f0f5ff;border:1px solid #dde8ff;border-radius:8px;padding:12px;margin-bottom:12px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+      .info-item .lbl{font-size:8px;color:#64748b;text-transform:uppercase;font-weight:700;margin-bottom:3px}
+      .info-item .val{font-size:13px;font-weight:900}
+      table{width:100%;border-collapse:collapse;font-size:9px}
+      th{background:#0f2040;color:#fff;padding:6px;text-align:center}
+      td{padding:4px 6px;border-bottom:1px solid #e2e8f0;text-align:center}
+      tr:nth-child(even){background:#f0f5ff}
+      @media print{@page{size:A4;margin:12mm}}
+    </style></head><body>
+    <h2>🔄 تفاصيل الوردية — ${s.userName||s.userEmail}</h2>
+    <div class="info">
+      <div class="info-item"><div class="lbl">بداية الوردية</div><div class="val">${fDate(s.startTime)}</div></div>
+      <div class="info-item"><div class="lbl">نهاية الوردية</div><div class="val">${s.endTime?fDate(s.endTime):'نشطة'}</div></div>
+      <div class="info-item"><div class="lbl">الحالة</div><div class="val">${s.status==='open'?'🟢 نشطة':'🔵 مقفلة'}</div></div>
+      <div class="info-item"><div class="lbl">إجمالي الأمتار</div><div class="val" style="color:#1d4ed8">${(s.totalMeters||0)}م</div></div>
+      <div class="info-item"><div class="lbl">إجمالي المصروفات</div><div class="val" style="color:#b91c1c">${fEN2(s.totalExpenses||0)}</div></div>
+      <div class="info-item"><div class="lbl">عدد الحركات</div><div class="val">${entries.length}</div></div>
+    </div>
+    <table><thead><tr><th>#</th><th>الوقت</th><th>النوع</th><th>البيان</th><th>أمتار</th><th>وارد</th><th>صادر</th></tr></thead>
+    <tbody>${rows||'<tr><td colspan="7" style="text-align:center;padding:14px;color:#94a3b8">لا توجد حركات في هذه الوردية</td></tr>'}</tbody></table>
+    <script>window.onload=()=>{window.print();}<\/script></body></html>`;
+    const win=window.open('','_blank');win.document.write(html);win.document.close();
+  } catch(e){ toast('⚠ خطأ في تحميل التفاصيل','err'); console.error(e); }
+};
+
+// تصدير PDF للوردية
+window.exportShiftPDF = window.viewShiftDetails;
+
+// ربط الحركات الجديدة بالوردية النشطة
+function getCurrentShiftId() {
+  return activeShift ? activeShift.id : null;
+}
+  card.classList.toggle('selected');
+  const cb = card.querySelector('.perm-check');
+  if (cb) cb.checked = card.classList.contains('selected');
+};
+
+window.renderLedger = function() { renderLedger(); };
+
+// Sidebar
+window.toggleSidebar = function(){
+  document.getElementById('sidebar').classList.toggle('collapsed');
+};
+window.openSidebar = function(){
+  document.getElementById('sidebar').classList.add('mobile-open');
+  document.getElementById('sb-overlay').classList.add('show');
+};
+window.closeSidebar = function(){
+  document.getElementById('sidebar').classList.remove('mobile-open');
+  document.getElementById('sb-overlay').classList.remove('show');
+};
+
+// Modal overlay close
+['edit-mo','confirm-mo'].forEach(id=>{
+  const el=document.getElementById(id);
+  if(el)el.addEventListener('click',function(e){if(e.target===this)closeMo(id);});
+});
+
+// PWA Manifest
+(function(){
+  const manifest={name:'نظام العهدة',short_name:'العهدة',start_url:'./',display:'standalone',orientation:'portrait',background_color:'#0a1628',theme_color:'#0a1628',lang:'ar',dir:'rtl',
+    icons:[{src:"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='100' fill='%230a1628'/%3E%3Crect x='60' y='60' width='392' height='392' rx='80' fill='%231d4ed8'/%3E%3Crect x='120' y='180' width='272' height='200' rx='16' fill='white' opacity='.95'/%3E%3Crect x='140' y='200' width='232' height='24' rx='6' fill='%230a1628'/%3E%3Crect x='140' y='240' width='180' height='14' rx='4' fill='%231d4ed8'/%3E%3Crect x='140' y='266' width='200' height='14' rx='4' fill='%231d4ed8' opacity='.5'/%3E%3Ccircle cx='340' cy='140' r='50' fill='%2310b981'/%3E%3Ctext x='340' y='152' font-size='36' text-anchor='middle' fill='white' font-family='Arial' font-weight='bold'%3E%E2%9C%93%3C/text%3E%3C/svg%3E",sizes:'512x512',type:'image/svg+xml',purpose:'any maskable'}]};
+  const blob=new Blob([JSON.stringify(manifest)],{type:'application/json'});
+  const pwaEl=document.getElementById('pwa-manifest');if(pwaEl)pwaEl.href=URL.createObjectURL(blob);
+})();
+
+// Online/Offline
+window.addEventListener('offline',()=>document.getElementById('offline-badge')?.classList.add('show'));
+window.addEventListener('online',()=>{document.getElementById('offline-badge')?.classList.remove('show');toast('✅ عاد الاتصال','ok');});
+if(!navigator.onLine)document.getElementById('offline-badge')?.classList.add('show');
+
+</script>
+
+<style>
+:root{
+  --b900:#0a1628;--b800:#0f2040;--b700:#1a3a6b;
+  --b600:#1d4ed8;--b500:#2563eb;--b400:#3b82f6;--b300:#93c5fd;--b200:#dbeafe;--b100:#eff6ff;
+  --green:#15803d;--green2:#dcfce7;--green3:#166534;
+  --red:#b91c1c;--red2:#fee2e2;--amber:#d97706;--amber2:#fef3c7;
+  --bg:#f0f5ff;--paper:#ffffff;--surface:#f8faff;--line:#dde8ff;
+  --text:#0f172a;--text2:#334155;--text3:#64748b;
+  --r:12px;--r2:8px;--sh:0 2px 12px rgba(10,22,40,.08);--sh2:0 8px 32px rgba(10,22,40,.15);
+  --sb-w:224px;--sb-col:64px;--topbar-h:56px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Tajawal',sans-serif;background:var(--bg);color:var(--text);min-height:100vh;direction:rtl;overflow-x:hidden}
+.hidden{display:none!important}
+/* منع وميض شاشة الدخول عند الريفريش */
+#auth-screen { transition: opacity 0.15s ease; }
+#app-wrap    { transition: opacity 0.15s ease; }
+
+/* AUTH */
+#auth-screen{position:fixed;inset:0;z-index:9000;background:linear-gradient(135deg,var(--b900) 0%,var(--b800) 60%,var(--b700) 100%);display:flex;align-items:center;justify-content:center;padding:20px}
+.auth-box{background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.1);border-radius:20px;padding:36px 32px;width:100%;max-width:380px;backdrop-filter:blur(20px);box-shadow:0 32px 80px rgba(0,0,0,.5);animation:authIn .4s ease}
+@keyframes authIn{from{opacity:0;transform:translateY(20px)}to{opacity:1;transform:translateY(0)}}
+.auth-logo{width:64px;height:64px;background:linear-gradient(135deg,var(--b500),var(--b400));border-radius:18px;display:flex;align-items:center;justify-content:center;margin:0 auto 18px;box-shadow:0 8px 24px rgba(37,99,235,.4);font-size:1.8rem}
+.auth-title{text-align:center;color:#fff;font-size:1.3rem;font-weight:900;margin-bottom:3px}
+.auth-sub{text-align:center;color:rgba(255,255,255,.4);font-size:.78rem;margin-bottom:24px}
+.auth-field{margin-bottom:13px}
+.auth-field label{display:block;font-size:.7rem;font-weight:700;color:rgba(255,255,255,.5);text-transform:uppercase;letter-spacing:.08em;margin-bottom:5px}
+.auth-field input{width:100%;background:rgba(255,255,255,.07);border:1.5px solid rgba(255,255,255,.1);border-radius:10px;padding:11px 14px;font-family:'Tajawal',sans-serif;font-size:.95rem;color:#fff;direction:rtl;outline:none;transition:.2s}
+.auth-field input::placeholder{color:rgba(255,255,255,.25)}
+.auth-field input:focus{border-color:var(--b400);background:rgba(255,255,255,.1);box-shadow:0 0 0 3px rgba(59,130,246,.2)}
+.auth-error{background:rgba(185,28,28,.2);border:1px solid rgba(185,28,28,.4);border-radius:8px;padding:9px 13px;font-size:.8rem;color:#fca5a5;margin-bottom:12px;text-align:center;display:none}
+.auth-error.show{display:block;animation:shake .3s ease}
+@keyframes shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
+.auth-btn{width:100%;background:linear-gradient(135deg,var(--b500),var(--b600));color:#fff;border:none;border-radius:10px;padding:13px;font-family:'Tajawal',sans-serif;font-size:1rem;font-weight:800;cursor:pointer;box-shadow:0 6px 20px rgba(37,99,235,.4);transition:.2s}
+.auth-btn:hover{transform:translateY(-1px);box-shadow:0 8px 28px rgba(37,99,235,.55)}
+.auth-btn:disabled{opacity:.6;cursor:not-allowed;transform:none}
+.auth-footer{text-align:center;margin-top:16px;font-size:.7rem;color:rgba(255,255,255,.2)}
+
+/* SIDEBAR */
+.sidebar{position:fixed;top:0;right:0;width:var(--sb-w);height:100vh;background:var(--b900);border-left:1px solid rgba(255,255,255,.06);display:flex;flex-direction:column;z-index:300;transition:width .25s cubic-bezier(.4,0,.2,1);overflow:hidden}
+.sidebar.collapsed{width:var(--sb-col)}
+.sb-toggle{padding:10px 14px;border-bottom:1px solid rgba(255,255,255,.06);flex-shrink:0}
+.sb-toggle-btn{width:36px;height:36px;background:rgba(255,255,255,.06);border:none;border-radius:9px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:.18s;flex-direction:column;gap:4px}
+.sb-toggle-btn:hover{background:rgba(255,255,255,.12)}
+.sb-toggle-btn span{display:block;width:18px;height:2.5px;border-radius:2px;background:#fff}
+.sb-logo{display:flex;align-items:center;gap:10px;padding:14px;border-bottom:1px solid rgba(255,255,255,.06);flex-shrink:0}
+.sb-logo-icon{width:36px;height:36px;background:linear-gradient(135deg,var(--b500),var(--b400));border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:1.1rem;flex-shrink:0;box-shadow:0 4px 12px rgba(37,99,235,.4)}
+.sb-logo-text h1{font-size:.88rem;font-weight:900;color:#fff;white-space:nowrap}
+.sb-logo-text span{font-size:.62rem;color:var(--b300);display:block;margin-top:1px;white-space:nowrap}
+.sb-nav{flex:1;overflow-y:auto;overflow-x:hidden;padding:8px 0;scrollbar-width:none}
+.sb-nav::-webkit-scrollbar{display:none}
+.sb-section{font-size:.6rem;font-weight:700;color:rgba(255,255,255,.3);text-transform:uppercase;letter-spacing:.1em;padding:10px 18px 4px;white-space:nowrap;overflow:hidden;transition:opacity .25s}
+.sidebar.collapsed .sb-section{opacity:0}
+.sb-item{display:flex;align-items:center;gap:12px;padding:10px 14px;cursor:pointer;border:none;background:none;width:100%;font-family:'Tajawal',sans-serif;font-size:.84rem;font-weight:700;color:rgba(255,255,255,.55);transition:all .18s;white-space:nowrap;position:relative;text-align:right}
+.sb-item:hover{background:rgba(255,255,255,.06);color:rgba(255,255,255,.85)}
+.sb-item.active{background:rgba(59,130,246,.18);color:var(--b300)}
+.sb-item.active::before{content:'';position:absolute;top:6px;bottom:6px;right:0;width:3px;background:var(--b400);border-radius:3px 0 0 3px}
+.si-icon{width:36px;height:36px;flex-shrink:0;display:flex;align-items:center;justify-content:center;border-radius:9px;font-size:1.05rem;background:rgba(255,255,255,.06);transition:.18s}
+.sb-item.active .si-icon{background:rgba(59,130,246,.25)}
+.si-label{flex:1;overflow:hidden;transition:opacity .25s}
+.si-badge{background:var(--b500);color:#fff;font-size:.58rem;font-weight:800;padding:1px 6px;border-radius:10px;flex-shrink:0;transition:opacity .25s}
+.sidebar.collapsed .si-label,.sidebar.collapsed .si-badge,.sidebar.collapsed .sb-section{opacity:0;pointer-events:none;width:0;overflow:hidden}
+
+/* MAIN */
+.main{margin-right:var(--sb-w);min-height:100vh;transition:margin-right .25s cubic-bezier(.4,0,.2,1);display:flex;flex-direction:column}
+.sidebar.collapsed~.main{margin-right:var(--sb-col)}
+.topbar{background:var(--paper);border-bottom:1px solid var(--line);padding:0 20px;height:var(--topbar-h);padding-top:env(safe-area-inset-top);height:calc(var(--topbar-h) + env(safe-area-inset-top));display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:200;box-shadow:var(--sh)}
+.tb-title{font-size:.95rem;font-weight:800;color:var(--text)}
+.tb-subtitle{font-size:.65rem;color:var(--text3);margin-top:1px}
+.tb-right{display:flex;align-items:center;gap:8px}
+.user-badge{display:flex;align-items:center;gap:7px;background:var(--surface);border:1px solid var(--line);border-radius:var(--r2);padding:5px 10px;cursor:pointer;font-size:.75rem;font-weight:700;color:var(--text2);transition:.15s}
+.user-badge:hover{background:var(--b100);color:var(--b600)}
+.ub-avatar{width:26px;height:26px;border-radius:50%;background:linear-gradient(135deg,var(--b500),var(--b400));display:flex;align-items:center;justify-content:center;font-size:.72rem;color:#fff;font-weight:800;flex-shrink:0}
+.ub-role{font-size:.62rem;color:var(--text3);display:block;margin-top:1px}
+
+/* CONTENT */
+.content{flex:1;padding:18px 20px;max-width:1000px}
+.page{display:none}.page.active{display:block;animation:fadeIn .2s ease}
+@keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
+.pg-header{margin-bottom:18px}
+.pg-header h2{font-size:1.2rem;font-weight:900;color:var(--text)}
+.pg-header p{font-size:.78rem;color:var(--text3);margin-top:3px}
+
+/* DASHBOARD */
+.balance-hero{background:linear-gradient(135deg,var(--b800) 0%,var(--b700) 100%);border-radius:var(--r);padding:22px 20px;margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;box-shadow:0 8px 24px rgba(10,22,40,.2);overflow:hidden;position:relative}
+.balance-hero::before{content:'';position:absolute;top:-40px;left:-40px;width:180px;height:180px;background:rgba(59,130,246,.1);border-radius:50%}
+.bh-label{font-size:.68rem;font-weight:700;color:var(--b300);text-transform:uppercase;letter-spacing:.1em;margin-bottom:5px}
+.bh-val{font-size:2.2rem;font-weight:900;color:#fff;line-height:1;letter-spacing:-.02em}
+.bh-val.neg{color:#fca5a5}
+.bh-sub{font-size:.72rem;color:rgba(255,255,255,.5);margin-top:5px}
+.bh-right{display:flex;flex-direction:column;gap:8px}
+.bh-stat .bs-l{font-size:.6rem;color:rgba(255,255,255,.45);text-transform:uppercase;letter-spacing:.05em}
+.bh-stat .bs-v{font-size:.95rem;font-weight:800;color:#fff}
+.bh-stat.in .bs-v{color:#86efac}.bh-stat.out .bs-v{color:#fca5a5}
+.dash-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:16px}
+@media(max-width:600px){.dash-grid{grid-template-columns:1fr 1fr}}
+.dash-card{background:var(--paper);border:1px solid var(--line);border-radius:var(--r);padding:16px;box-shadow:var(--sh);position:relative;overflow:hidden;transition:transform .2s,box-shadow .2s}
+.dash-card:hover{transform:translateY(-2px);box-shadow:var(--sh2)}
+.dash-card::after{content:'';position:absolute;bottom:0;left:0;right:0;height:3px}
+.dash-card.dc-blue::after{background:linear-gradient(90deg,var(--b500),var(--b400))}
+.dash-card.dc-amber::after{background:linear-gradient(90deg,var(--amber),#f59e0b)}
+.dash-card.dc-teal::after{background:linear-gradient(90deg,#0891b2,#22d3ee)}
+.dc-icon{font-size:1.4rem;margin-bottom:8px;display:block}
+.dc-label{font-size:.62rem;font-weight:700;color:var(--text3);text-transform:uppercase;letter-spacing:.06em;margin-bottom:5px}
+.dc-value{font-size:1.35rem;font-weight:900;color:var(--text)}
+.dc-sub{font-size:.68rem;color:var(--text3);margin-top:4px}
+.quick-actions{display:flex;gap:10px;margin-bottom:18px;flex-wrap:wrap}
+.qa-btn{display:flex;align-items:center;gap:8px;padding:9px 16px;background:var(--paper);border:1px solid var(--line);border-radius:var(--r2);cursor:pointer;font-family:'Tajawal',sans-serif;font-size:.8rem;font-weight:700;color:var(--text2);transition:all .18s;box-shadow:var(--sh)}
+.qa-btn:hover{border-color:var(--b400);color:var(--b500);background:var(--b100)}
+.dash-recent{background:var(--paper);border:1px solid var(--line);border-radius:var(--r);overflow:hidden;box-shadow:var(--sh)}
+.dr-head{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}
+.dr-head h3{font-size:.84rem;font-weight:800;color:var(--text)}
+.dr-head span{font-size:.7rem;color:var(--text3)}
+
+/* FORMS */
+.card{background:var(--paper);border:1px solid var(--line);border-radius:var(--r);overflow:hidden;box-shadow:var(--sh);margin-bottom:14px}
+.card-h{padding:11px 16px;display:flex;align-items:center;gap:9px;border-bottom:1px solid var(--line)}
+.card-h .ch-ico{width:30px;height:30px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:.92rem;flex-shrink:0}
+.card-h.blue .ch-ico{background:var(--b200)}.card-h.green .ch-ico{background:var(--green2)}.card-h.amber .ch-ico{background:var(--amber2)}
+.card-h h3{font-size:.86rem;font-weight:800;color:var(--text)}
+.card-b{padding:16px}
+.ctypes{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
+.ctype{border:2px solid var(--line);border-radius:var(--r2);padding:14px 10px;cursor:pointer;text-align:center;background:var(--surface);transition:.18s;font-family:'Tajawal',sans-serif}
+.ctype:hover{border-color:var(--b400)}
+.ctype .cico{font-size:1.6rem;display:block;margin-bottom:5px}
+.ctype .clbl{font-size:.88rem;font-weight:800;display:block}
+.ctype.act-r{border-color:var(--green);background:var(--green2)}
+.ctype.act-d{border-color:var(--red);background:var(--red2)}
+.etypes{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-bottom:12px}
+@media(max-width:400px){.etypes{grid-template-columns:repeat(2,1fr)}}
+.etype{background:var(--surface);border:2px solid var(--line);border-radius:var(--r2);padding:10px 6px;cursor:pointer;text-align:center;transition:.15s;font-family:'Tajawal',sans-serif}
+.etype:hover,.etype.act{border-color:var(--amber);background:var(--amber2)}
+.etype .eico{font-size:1.3rem;display:block;margin-bottom:3px}
+.etype .elbl{font-size:.7rem;font-weight:800;color:var(--text)}
+.sdv{font-size:.67rem;font-weight:700;color:var(--text3);text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+.fg{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.fg .full{grid-column:1/-1}
+@media(max-width:420px){.fg{grid-template-columns:1fr}}
+label{display:block;font-size:.67rem;font-weight:700;color:var(--text3);margin-bottom:4px;letter-spacing:.04em;text-transform:uppercase}
+input,select,textarea{width:100%;font-family:'Tajawal',sans-serif;font-size:.9rem;border:1.5px solid var(--line);border-radius:var(--r2);padding:9px 12px;background:var(--surface);color:var(--text);direction:rtl;transition:.15s;-webkit-appearance:none;outline:none}
+input:focus,select:focus{border-color:var(--b500);background:#fff;box-shadow:0 0 0 3px rgba(37,99,235,.1)}
+.mhint{font-size:.7rem;color:var(--b500);font-weight:700;margin-top:3px}
+.br{display:flex;gap:8px;margin-top:12px}
+.btn{flex:1;font-family:'Tajawal',sans-serif;font-weight:800;font-size:.88rem;border:none;border-radius:var(--r2);padding:11px;cursor:pointer;transition:.15s}
+.btn:active{transform:scale(.97)}
+.btn-blue{background:linear-gradient(135deg,var(--b500),var(--b600));color:#fff;box-shadow:0 4px 12px rgba(37,99,235,.3)}
+.btn-green{background:linear-gradient(135deg,var(--green),var(--green3));color:#fff}
+.btn-red{background:linear-gradient(135deg,var(--red),#991b1b);color:#fff}
+.btn-amber{background:linear-gradient(135deg,var(--amber),#b45309);color:#fff}
+.btn-ghost{background:var(--surface);color:var(--text2);border:1.5px solid var(--line);flex:0 0 auto;padding:11px 14px}
+.btn-ghost:hover{border-color:var(--b400)}
+
+/* TABLES */
+.table-wrap{background:var(--paper);border:1px solid var(--line);border-radius:var(--r);overflow:hidden;box-shadow:var(--sh);margin-bottom:14px}
+.table-head{padding:10px 16px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);background:var(--surface)}
+.table-head .th-t{font-size:.8rem;font-weight:800;color:var(--text)}
+.table-head .th-c{font-size:.68rem;color:var(--text3)}
+.scroll-x{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.scroll-x::-webkit-scrollbar{height:3px}.scroll-x::-webkit-scrollbar-thumb{background:var(--line);border-radius:2px}
+table{width:100%;min-width:560px;border-collapse:collapse;font-size:.79rem;direction:rtl}
+thead th{background:var(--b900);color:rgba(255,255,255,.7);font-weight:700;padding:8px 10px;text-align:center;white-space:nowrap;font-size:.68rem;letter-spacing:.04em;text-transform:uppercase}
+tbody tr{border-bottom:1px solid var(--line);transition:background .1s}
+tbody tr:hover{background:var(--b100)}
+td{padding:8px 10px;text-align:center;vertical-align:middle;color:var(--text2)}
+td.td-deb{color:var(--green);font-weight:700}
+td.td-crd{color:var(--red);font-weight:700}
+td.td-bp{color:var(--green);font-weight:800;background:var(--green2)}
+td.td-bn{color:var(--red);font-weight:800;background:var(--red2)}
+td.td-act button{background:none;border:1px solid var(--line);border-radius:5px;cursor:pointer;padding:3px 7px;margin:0 2px;font-size:.8rem;transition:.12s}
+td.td-act button:hover{background:var(--red2);border-color:var(--red)}
+td.td-act button.eb:hover{background:var(--b200);border-color:var(--b400)}
+.badge{display:inline-flex;align-items:center;gap:3px;border-radius:5px;padding:2px 7px;font-size:.65rem;font-weight:700;white-space:nowrap}
+.badge-in{background:var(--green2);color:var(--green);border:1px solid rgba(21,128,61,.2)}
+.badge-out{background:var(--red2);color:var(--red);border:1px solid rgba(185,28,28,.2)}
+.badge-exp{background:var(--amber2);color:var(--amber);border:1px solid rgba(217,119,6,.2)}
+.badge-meter{background:var(--b200);color:var(--b600);border:1px solid rgba(37,99,235,.2)}
+.fil{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.fil input,.fil select{font-size:.79rem;padding:7px 10px;flex:1;min-width:110px}
+.rg{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px}
+@media(max-width:500px){.rg{grid-template-columns:1fr 1fr}}
+.rcard{background:var(--paper);border:1px solid var(--line);border-radius:var(--r);padding:14px;text-align:center;box-shadow:var(--sh);transition:transform .2s}
+.rcard:hover{transform:translateY(-2px)}
+.rcard .rl{font-size:.61rem;font-weight:700;color:var(--text3);text-transform:uppercase;letter-spacing:.05em;margin-bottom:5px}
+.rcard .rv{font-size:1.15rem;font-weight:900}
+.rcard.rg2 .rv{color:var(--green)}.rcard.rr .rv{color:var(--red)}.rcard.rb .rv{color:var(--b600)}.rcard.ra .rv{color:var(--amber)}
+.brow{padding:9px 0;border-bottom:1px solid var(--line)}
+.brow:last-child{border-bottom:none}
+.brow-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:4px}
+.brow-label{font-size:.82rem;font-weight:700;color:var(--text2)}
+.brow-val{font-size:.84rem;font-weight:800;color:var(--red)}
+.brow-bar-bg{height:4px;background:var(--line);border-radius:2px;overflow:hidden}
+.brow-bar{height:100%;background:linear-gradient(90deg,var(--amber),var(--b500));border-radius:2px;transition:width .4s}
+
+/* USERS */
+.user-row{display:flex;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);gap:10px}
+.user-row:last-child{border-bottom:none}
+.user-avatar{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,var(--b500),var(--b400));display:flex;align-items:center;justify-content:center;font-size:.88rem;color:#fff;font-weight:800;flex-shrink:0}
+.user-info{flex:1}
+.user-name{font-size:.86rem;font-weight:700;color:var(--text)}
+
+/* SETTINGS */
+.setting-group{background:var(--paper);border:1px solid var(--line);border-radius:var(--r);overflow:hidden;margin-bottom:14px;box-shadow:var(--sh)}
+.sg-h{padding:12px 16px;background:var(--surface);border-bottom:1px solid var(--line);font-size:.84rem;font-weight:800;color:var(--text);display:flex;align-items:center;gap:8px}
+.sg-row{display:flex;align-items:center;padding:13px 16px;border-bottom:1px solid var(--line);gap:12px}
+.sg-row:last-child{border-bottom:none}
+.sg-row .sg-ico{font-size:1.2rem;width:28px;text-align:center;flex-shrink:0}
+.sg-row .sg-info{flex:1}
+.sg-row .sg-info .sg-label{font-size:.84rem;font-weight:700;color:var(--text)}
+.sg-row .sg-info .sg-desc{font-size:.7rem;color:var(--text3);margin-top:2px}
+.sg-btn{background:var(--b500);color:#fff;border:none;border-radius:var(--r2);padding:8px 16px;font-family:'Tajawal',sans-serif;font-size:.78rem;font-weight:700;cursor:pointer;transition:.15s;flex-shrink:0}
+.sg-btn:hover{background:var(--b600)}.sg-btn:disabled{opacity:.6;cursor:not-allowed}
+.sg-btn.danger{background:var(--red)}.sg-btn.danger:hover{background:#991b1b}
+.sg-btn.neutral{background:var(--b700)}.sg-btn.neutral:hover{background:var(--b800)}
+
+/* TOAST */
+.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(60px);background:var(--b900);color:#fff;border-radius:10px;padding:11px 20px;font-size:.84rem;font-weight:700;z-index:9999;transition:all .28s cubic-bezier(.34,1.56,.64,1);opacity:0;pointer-events:none;white-space:nowrap;box-shadow:var(--sh2);max-width:90vw;text-align:center}
+.toast.show{transform:translateX(-50%) translateY(0);opacity:1}
+.toast.ok{background:var(--green)}.toast.err{background:var(--red)}
+
+/* MODAL */
+.mo{display:none;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:500;align-items:center;justify-content:center;padding:16px;backdrop-filter:blur(3px)}
+.mo.open{display:flex}
+.mo-box{background:var(--paper);border-radius:14px;padding:20px;width:100%;max-width:420px;max-height:90vh;overflow-y:auto;box-shadow:0 24px 60px rgba(0,0,0,.3);animation:mIn .2s ease}
+@keyframes mIn{from{opacity:0;transform:scale(.95)}to{opacity:1;transform:scale(1)}}
+.mo-box h3{font-size:.92rem;font-weight:800;margin-bottom:13px;padding-bottom:9px;border-bottom:2px solid var(--b400);color:var(--text)}
+.confirm-body{text-align:center;padding:8px 0 4px}
+.confirm-body .ci{font-size:2.5rem;margin-bottom:8px}
+.confirm-body p{font-size:.82rem;color:var(--text3);margin-bottom:14px;line-height:1.6}
+
+/* OVERLAY / PWA */
+.sb-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:299;backdrop-filter:blur(2px)}
+.sb-overlay.show{display:block}
+.offline-badge{display:none;position:fixed;top:calc(var(--topbar-h) + env(safe-area-inset-top) + 6px);left:50%;transform:translateX(-50%);background:rgba(217,119,6,.9);color:#fff;font-size:.73rem;font-weight:800;padding:4px 13px;border-radius:20px;z-index:250;white-space:nowrap}
+.offline-badge.show{display:block}
+.mobile-menu-btn{display:none;width:36px;height:36px;background:var(--b100);border:1px solid var(--line);border-radius:var(--r2);cursor:pointer;align-items:center;justify-content:center;flex-direction:column;gap:4px}
+.mobile-menu-btn span{display:block;width:16px;height:2px;background:var(--b600);border-radius:2px}
+
+@media(max-width:768px){
+  :root{--sb-w:240px}
+  .sidebar{transform:translateX(100%);width:var(--sb-w)!important;transition:transform .25s cubic-bezier(.4,0,.2,1)}
+  .sidebar.mobile-open{transform:translateX(0)}
+  .main{margin-right:0!important}
+  .mobile-menu-btn{display:flex!important}
+  .content{padding:14px}
+}
+/* SHIFTS */
+.shift-card{background:var(--paper);border:1.5px solid var(--line);border-radius:var(--r);padding:16px;margin-bottom:12px;box-shadow:var(--sh);transition:all .2s}
+.shift-card:hover{transform:translateY(-1px);box-shadow:var(--sh2)}
+.shift-card-head{display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:10px;gap:10px}
+.shift-card-info h4{font-size:.9rem;font-weight:800;color:var(--text);margin-bottom:3px}
+.shift-card-info span{font-size:.72rem;color:var(--text3)}
+.shift-status{font-size:.7rem;font-weight:700;padding:3px 10px;border-radius:10px;white-space:nowrap;flex-shrink:0}
+.shift-status.open{background:rgba(21,128,61,.15);color:var(--green);border:1px solid rgba(21,128,61,.3)}
+.shift-status.closed{background:var(--b100);color:var(--b600);border:1px solid var(--b200)}
+.shift-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+.shift-stat{text-align:center}
+.shift-stat .ss-val{font-size:.95rem;font-weight:900;color:var(--text);display:block}
+.shift-stat .ss-lbl{font-size:.62rem;color:var(--text3);text-transform:uppercase;letter-spacing:.04em}
+.shift-actions{display:flex;gap:7px;margin-top:12px;flex-wrap:wrap}
+.shift-btn{font-family:'Tajawal',sans-serif;font-size:.78rem;font-weight:700;border:none;border-radius:var(--r2);padding:7px 14px;cursor:pointer;transition:.15s}
+.shift-btn.close{background:var(--red);color:#fff}
+.shift-btn.close:hover{background:#991b1b}
+.shift-btn.view{background:var(--b100);color:var(--b600);border:1px solid var(--b200)}
+.shift-btn.view:hover{background:var(--b200)}
+.shift-btn.delete{background:var(--red2);color:var(--red);border:1px solid rgba(185,28,28,.2)}
+.shift-btn.delete:hover{background:var(--red);color:#fff}
+.shift-btn.pdf{background:var(--green2);color:var(--green);border:1px solid rgba(21,128,61,.2)}
+.shift-btn.pdf:hover{background:var(--green);color:#fff}
+.active-shift-hero{background:linear-gradient(135deg,var(--green3),var(--green));border-radius:var(--r);padding:20px;color:#fff;text-align:center;margin-bottom:14px}
+.active-shift-hero .ash-time{font-size:2rem;font-weight:900;margin:8px 0}
+.active-shift-hero .ash-label{font-size:.72rem;opacity:.75;text-transform:uppercase;letter-spacing:.08em}
+.active-shift-hero .ash-entries{font-size:.82rem;opacity:.85;margin-top:6px}
+.perm-card{display:flex;align-items:center;gap:10px;padding:11px 13px;background:var(--surface);border:2px solid var(--line);border-radius:var(--r2);cursor:pointer;transition:all .15s;user-select:none}
+.perm-card:hover{border-color:var(--b400);background:var(--b100)}
+.perm-card.selected{border-color:var(--b500);background:var(--b100)}
+.perm-card .perm-icon{font-size:1.2rem;flex-shrink:0}
+.perm-card .perm-label{flex:1;font-size:.82rem;font-weight:700;color:var(--text)}
+.perm-card.selected .perm-label{color:var(--b600)}
+.perm-check-box{width:22px;height:22px;border-radius:6px;border:2px solid var(--line);display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:all .15s;background:#fff}
+.perm-check-box span{color:transparent;font-size:.85rem;font-weight:900;transition:.12s}
+.perm-card.selected .perm-check-box{background:var(--b500);border-color:var(--b500)}
+.perm-card.selected .perm-check-box span{color:#fff}
+
+@media print{
+  .sidebar,.topbar,.br,.fil,td.td-act,.mobile-menu-btn,#auth-screen{display:none!important}
+  .main{margin-right:0!important}
+  .page{display:block!important;padding:0}
+}
+</style>
+</head>
+<body>
+
+<!-- AUTH SCREEN - مخفي مبدئياً لمنع الوميض -->
+<div id="auth-screen" class="hidden">
+  <div class="auth-box">
+    <div class="auth-logo">🏦</div>
+    <div class="auth-title">نظام العهدة</div>
+    <div class="auth-sub">سجّل دخولك للمتابعة</div>
+    <div class="auth-error" id="auth-error"></div>
+    <div class="auth-field">
+      <label>البريد الإلكتروني</label>
+      <input type="email" id="auth-email" placeholder="example@email.com" autocomplete="email" inputmode="email" onkeydown="if(event.key==='Enter')document.getElementById('auth-password').focus()">
+    </div>
+    <div class="auth-field">
+      <label>كلمة المرور</label>
+      <input type="password" id="auth-password" placeholder="••••••••" autocomplete="current-password" onkeydown="if(event.key==='Enter')doLogin()">
+    </div>
+    <button class="auth-btn" id="login-btn" onclick="doLogin()">دخول</button>
+    <div class="auth-footer">نظام العهدة والمصروفات © 2026</div>
+  </div>
+</div>
+
+<!-- APP WRAPPER -->
+<div id="app-wrap" class="hidden">
+
+<!-- SIDEBAR OVERLAY -->
+<div class="sb-overlay" id="sb-overlay" onclick="closeSidebar()"></div>
+
+<!-- SIDEBAR -->
+<nav class="sidebar" id="sidebar">
+  <div class="sb-toggle">
+    <button class="sb-toggle-btn" onclick="toggleSidebar()">
+      <span></span><span></span><span></span>
+    </button>
+  </div>
+  <div class="sb-logo">
+    <div class="sb-logo-icon">🏦</div>
+    <div class="sb-logo-text">
+      <h1>نظام العهدة</h1>
+      <span id="sb-date-lbl">—</span>
+    </div>
+  </div>
+  <div class="sb-nav">
+    <div class="sb-section">الرئيسية</div>
+    <button class="sb-item" data-page="pg-dash" onclick="showPage(this)">
+      <span class="si-icon">🏠</span><span class="si-label">الصفحة الرئيسية</span>
+    </button>
+    <div class="sb-section">المعاملات</div>
+    <button class="sb-item" data-page="pg-meters" onclick="showPage(this)">
+      <span class="si-icon">📏</span><span class="si-label">سندات الأمتار</span>
+      <span class="si-badge" id="sb-badge-m">0</span>
+    </button>
+    <button class="sb-item" data-page="pg-custody" onclick="showPage(this)">
+      <span class="si-icon">🗂</span><span class="si-label">العهدة</span>
+      <span class="si-badge" id="sb-badge-c">0</span>
+    </button>
+    <button class="sb-item" data-page="pg-expense" onclick="showPage(this)">
+      <span class="si-icon">💸</span><span class="si-label">المصروفات</span>
+      <span class="si-badge" id="sb-badge-e">0</span>
+    </button>
+    <div class="sb-section">التحليل</div>
+    <button class="sb-item" data-page="pg-ledger" onclick="showPage(this)">
+      <span class="si-icon">📒</span><span class="si-label">دفتر الحركات</span>
+    </button>
+    <button class="sb-item" data-page="pg-report" onclick="showPage(this)">
+      <span class="si-icon">📊</span><span class="si-label">التقارير</span>
+    </button>
+    <div class="sb-section">الإدارة</div>
+    <button class="sb-item" data-page="pg-shifts" onclick="showPage(this)">
+      <span class="si-icon">🔄</span><span class="si-label">الورديات</span>
+    </button>
+    <button class="sb-item" data-page="pg-users" onclick="showPage(this)">
+      <span class="si-icon">👥</span><span class="si-label">إدارة المستخدمين</span>
+    </button>
+    <button class="sb-item" data-page="pg-settings" onclick="showPage(this)">
+      <span class="si-icon">⚙️</span><span class="si-label">الإعدادات</span>
+    </button>
+  </div>
+</nav>
+
+<!-- MAIN -->
+<div class="main">
+  <header class="topbar">
+    <div style="display:flex;align-items:center;gap:10px">
+      <button class="mobile-menu-btn" onclick="openSidebar()"><span></span><span></span><span></span></button>
+      <div>
+        <div class="tb-title" id="pg-title">الصفحة الرئيسية</div>
+        <div class="tb-subtitle" id="tb-date">—</div>
+      </div>
+    </div>
+    <div class="tb-right">
+      <div class="user-badge" onclick="navTo('pg-settings')">
+        <div class="ub-avatar" id="tb-avatar">م</div>
+        <div>
+          <span id="tb-username" style="display:block;font-size:.78rem;font-weight:700;color:var(--text)">—</span>
+          <span class="ub-role" id="tb-role-lbl">—</span>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div class="content">
+
+    <!-- DASHBOARD -->
+    <div id="pg-dash" class="page">
+      <div class="pg-header"><h2>مرحباً 👋</h2><p id="dash-greeting">جاري التحميل...</p></div>
+      <div class="balance-hero">
+        <div>
+          <div class="bh-label">الرصيد المتاح</div>
+          <div class="bh-val" id="d-bal">0.00 <span style="font-size:.9rem;opacity:.6">ر.س</span></div>
+          <div class="bh-sub" id="d-total-entries">0 حركة</div>
+        </div>
+        <div class="bh-right">
+          <div class="bh-stat in"><div class="bs-l">الوارد</div><div class="bs-v" id="d-deb">0.00</div></div>
+          <div class="bh-stat out"><div class="bs-l">الصادر</div><div class="bs-v" id="d-crd">0.00</div></div>
+        </div>
+      </div>
+      <div class="dash-grid">
+        <div class="dash-card dc-blue"><span class="dc-icon">📏</span><div class="dc-label">سندات الأمتار</div><div class="dc-value" id="d-cnt-m">0</div><div class="dc-sub" id="d-met-total">0 م</div></div>
+        <div class="dash-card dc-amber"><span class="dc-icon">💸</span><div class="dc-label">المصروفات</div><div class="dc-value" id="d-cnt-e">0</div><div class="dc-sub" id="d-exp-total">0 ر.س</div></div>
+        <div class="dash-card dc-teal"><span class="dc-icon">🗂</span><div class="dc-label">العهدة</div><div class="dc-value" id="d-cnt-c">0</div><div class="dc-sub">استلام وتسليم</div></div>
+      </div>
+      <div class="quick-actions">
+        <button class="qa-btn" onclick="navTo('pg-meters')">📏 سند أمتار</button>
+        <button class="qa-btn" onclick="navTo('pg-custody')">📥 حركة عهدة</button>
+        <button class="qa-btn" onclick="navTo('pg-expense')">💸 مصروف</button>
+      </div>
+      <div class="dash-recent">
+        <div class="dr-head"><h3>📅 آخر الحركات</h3><span id="d-recent-count"></span></div>
+        <div class="scroll-x"><table>
+          <thead><tr><th>التاريخ</th><th>النوع</th><th>البيان</th><th>بواسطة</th><th>صادر</th><th>الرصيد</th></tr></thead>
+          <tbody id="d-recent"></tbody>
+        </table></div>
+      </div>
+    </div>
+
+    <!-- سندات الأمتار -->
+    <div id="pg-meters" class="page">
+      <div class="pg-header"><h2>📏 سندات الأمتار</h2></div>
+      <div class="card">
+        <div class="card-h blue"><div class="ch-ico">📏</div><h3>سند أمتار جديد</h3></div>
+        <div class="card-b">
+          <div class="fg">
+            <div><label>التاريخ</label><input type="date" id="m-date" tabindex="1"></div>
+            <div><label>رقم الفاتورة</label><input type="text" id="m-ref" placeholder="001" inputmode="numeric" tabindex="2" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('m-plate').focus()}"></div>
+            <div><label>رقم اللوحة</label><input type="text" id="m-plate" placeholder="7717" inputmode="numeric" tabindex="3" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('m-meters').focus()}"></div>
+            <div>
+              <label>عدد الأمتار</label>
+              <input type="number" id="m-meters" min="0" step="0.1" placeholder="0" inputmode="decimal" oninput="calcFromMeters()" tabindex="4" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('m-amount').focus()}">
+              <div class="mhint" id="m-hint">0 × 14 = <strong>0.00 ر.س</strong></div>
+            </div>
+            <div>
+              <label>المبلغ (ريال)</label>
+              <input type="number" id="m-amount" min="0" step="0.01" placeholder="0.00" inputmode="decimal" oninput="calcFromAmount()" tabindex="5" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('m-time').focus()}">
+              <div class="mhint" id="m-hint2" style="color:#0891b2">أدخل المبلغ لحساب الأمتار</div>
+            </div>
+            <div><label>الوقت</label><input type="time" id="m-time" tabindex="6" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('m-desc').focus()}"></div>
+            <div class="full"><label>البيان</label><input type="text" id="m-desc" placeholder="ثمن السداد للوحة رقم ..." tabindex="7" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('m-notes').focus()}"></div>
+            <div class="full"><label>ملاحظات</label><input type="text" id="m-notes" placeholder="تفاصيل..." tabindex="8" enterkeyhint="done" onkeydown="if(event.key==='Enter'){event.preventDefault();addMeter()}"></div>
+          </div>
+          <div class="br"><button class="btn btn-blue" onclick="addMeter()" tabindex="9">✔ حفظ</button><button class="btn btn-ghost" onclick="clrForm('m')">↺</button></div>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <div class="table-head"><span class="th-t">سجل الأمتار</span><span class="th-c" id="m-lbl"></span></div>
+        <div class="scroll-x"><table>
+          <thead><tr><th>#</th><th>التاريخ</th><th>السند</th><th>اللوحة</th><th>البيان</th><th>أمتار</th><th>المبلغ</th><th>الرصيد</th><th>بواسطة</th><th>ملاحظات</th><th>⚙</th></tr></thead>
+          <tbody id="m-tbody"></tbody>
+        </table></div>
+      </div>
+    </div>
+
+    <!-- العهدة -->
+    <div id="pg-custody" class="page">
+      <div class="pg-header"><h2>🗂 العهدة</h2></div>
+      <div class="card">
+        <div class="card-h blue"><div class="ch-ico">🗂</div><h3>حركة عهدة جديدة</h3></div>
+        <div class="card-b">
+          <div class="sdv">نوع الحركة</div>
+          <div class="ctypes">
+            <div class="ctype act-r" id="ct-rec" onclick="setCType('r')"><span class="cico">📥</span><span class="clbl" style="color:var(--green)">استلام عهدة</span></div>
+            <div class="ctype" id="ct-del" onclick="setCType('d')"><span class="cico">📤</span><span class="clbl" style="color:var(--red)">تسليم عهدة</span></div>
+          </div>
+          <div class="fg">
+            <div><label>التاريخ</label><input type="date" id="c-date"></div>
+            <div><label>رقم السند</label><input type="text" id="c-ref" placeholder="VCH-001" inputmode="numeric"></div>
+            <div class="full"><label>البيان</label><input type="text" id="c-desc" placeholder="مثال: استلام عهدة من المشرف..."></div>
+            <div><label>المبلغ (ريال)</label><input type="number" id="c-amount" min="0" step="0.01" placeholder="0.00" inputmode="decimal"></div>
+            <div><label>ملاحظات</label><input type="text" id="c-notes" placeholder="تفاصيل..." onkeydown="if(event.key==='Enter'){event.preventDefault();addCustody()}"></div>
+          </div>
+          <div class="br"><button class="btn btn-green" id="c-savebtn" onclick="addCustody()">📥 حفظ</button><button class="btn btn-ghost" onclick="clrForm('c')">↺</button></div>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <div class="table-head"><span class="th-t">سجل العهدة</span><span class="th-c" id="c-lbl"></span></div>
+        <div class="scroll-x"><table>
+          <thead><tr><th>#</th><th>التاريخ</th><th>السند</th><th>البيان</th><th>النوع</th><th>وارد</th><th>صادر</th><th>الرصيد</th><th>بواسطة</th><th>⚙</th></tr></thead>
+          <tbody id="c-tbody"></tbody>
+        </table></div>
+      </div>
+    </div>
+
+    <!-- المصروفات -->
+    <div id="pg-expense" class="page">
+      <div class="pg-header"><h2>💸 المصروفات</h2></div>
+      <div class="card">
+        <div class="card-h amber"><div class="ch-ico">💸</div><h3>مصروف جديد</h3></div>
+        <div class="card-b">
+          <div class="sdv">تصنيف المصروف</div>
+          <div class="etypes">
+            <div class="etype act" onclick="setEType('fuel',this)"><span class="eico">⛽</span><span class="elbl">وقود</span></div>
+            <div class="etype" onclick="setEType('food',this)"><span class="eico">🍱</span><span class="elbl">وجبات</span></div>
+            <div class="etype" onclick="setEType('water',this)"><span class="eico">💧</span><span class="elbl">مياه</span></div>
+            <div class="etype" onclick="setEType('tools',this)"><span class="eico">🔧</span><span class="elbl">أدوات</span></div>
+            <div class="etype" onclick="setEType('trans',this)"><span class="eico">🚗</span><span class="elbl">نقل</span></div>
+            <div class="etype" onclick="setEType('other',this)"><span class="eico">📦</span><span class="elbl">أخرى</span></div>
+            <div class="etype" id="etype-custom" onclick="setEType('custom',this)"><span class="eico">✏️</span><span class="elbl">مخصص</span></div>
+          </div>
+          <div id="custom-type-wrap" style="display:none;margin-bottom:10px">
+            <label>اسم نوع المصروف</label>
+            <input type="text" id="e-custom-type" placeholder="مثال: غرامة، إيجار...">
+          </div>
+          <div class="fg">
+            <div><label>التاريخ</label><input type="date" id="e-date"></div>
+            <div><label>رقم الفاتورة</label><input type="text" id="e-ref" placeholder="F-001" inputmode="numeric"></div>
+            <div class="full"><label>البيان</label><input type="text" id="e-desc" placeholder="وصف المصروف..."></div>
+            <div><label>المبلغ (ريال)</label><input type="number" id="e-amount" min="0" step="0.01" placeholder="0.00" inputmode="decimal"></div>
+            <div><label>ملاحظات</label><input type="text" id="e-notes" placeholder="تفاصيل..." onkeydown="if(event.key==='Enter'){event.preventDefault();addExpense()}"></div>
+          </div>
+          <div class="br"><button class="btn btn-amber" onclick="addExpense()">✔ حفظ</button><button class="btn btn-ghost" onclick="clrForm('e')">↺</button></div>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <div class="table-head"><span class="th-t">سجل المصروفات</span><span class="th-c" id="e-lbl"></span></div>
+        <div class="scroll-x"><table>
+          <thead><tr><th>#</th><th>التاريخ</th><th>الفاتورة</th><th>التصنيف</th><th>البيان</th><th>المبلغ</th><th>الرصيد</th><th>بواسطة</th><th>⚙</th></tr></thead>
+          <tbody id="e-tbody"></tbody>
+        </table></div>
+      </div>
+    </div>
+
+    <!-- دفتر الحركات -->
+    <div id="pg-ledger" class="page">
+      <div class="pg-header"><h2>📒 دفتر الحركات</h2></div>
+      <div class="fil">
+        <input type="text" id="l-search" placeholder="🔍 بحث..." oninput="renderLedger()">
+        <select id="l-type" onchange="renderLedger()">
+          <option value="all">كل الحركات</option>
+          <option value="meter">سندات الأمتار</option>
+          <option value="custody">العهدة</option>
+          <option value="expense">المصروفات</option>
+        </select>
+        <input type="date" id="l-from" onchange="renderLedger()">
+        <input type="date" id="l-to"   onchange="renderLedger()">
+      </div>
+      <div class="table-wrap">
+        <div class="table-head"><span class="th-t">دفتر الحركات الشامل</span><span class="th-c" id="l-lbl"></span></div>
+        <div class="scroll-x"><table>
+          <thead><tr><th>#</th><th>التاريخ</th><th>المرجع</th><th>النوع</th><th>البيان</th><th>أمتار</th><th>وارد</th><th>صادر</th><th>الرصيد</th><th>بواسطة</th><th>ملاحظات</th></tr></thead>
+          <tbody id="l-tbody"></tbody>
+        </table></div>
+      </div>
+    </div>
+
+    <!-- التقارير -->
+    <div id="pg-report" class="page">
+      <div class="pg-header"><h2>📊 التقارير</h2></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:9px;margin-bottom:16px">
+        <button class="btn btn-blue"  onclick="exportShortExcel()" style="font-size:.78rem">📊 Excel مختصر</button>
+        <button class="btn btn-red"   onclick="exportShortPDF()"   style="font-size:.78rem">🖨 PDF مختصر</button>
+        <button class="btn btn-ghost" onclick="exportExcel()"      style="font-size:.78rem">📊 Excel شامل</button>
+        <button class="btn btn-ghost" onclick="exportPDF()"        style="font-size:.78rem">🖨 PDF شامل</button>
+      </div>
+      <div class="rg">
+        <div class="rcard rg2"><div class="rl">الرصيد الحالي</div><div class="rv" id="r-bal">0.00</div></div>
+        <div class="rcard rb"><div class="rl">إجمالي الوارد</div><div class="rv" id="r-rec">0.00</div></div>
+        <div class="rcard rr"><div class="rl">إجمالي الصادر</div><div class="rv" id="r-out">0.00</div></div>
+        <div class="rcard ra"><div class="rl">عدد الأمتار (م)</div><div class="rv" id="r-met">0</div></div>
+        <div class="rcard rb"><div class="rl">📏 سندات الأمتار</div><div class="rv" id="r-inv-m">0</div></div>
+        <div class="rcard rr"><div class="rl">💸 فواتير المصروفات</div><div class="rv" id="r-inv-e">0</div></div>
+        <div class="rcard"><div class="rl">🗂 حركات العهدة</div><div class="rv" id="r-inv-c">0</div></div>
+        <div class="rcard"><div class="rl">إجمالي الحركات</div><div class="rv" id="r-cnt">0</div></div>
+      </div>
+
+      <!-- نشاط المستخدمين -->
+      <div class="card">
+        <div class="card-h blue"><div class="ch-ico">👥</div><h3>نشاط المستخدمين</h3></div>
+        <div class="card-b" id="r-activity"><p style="color:var(--text3);text-align:center;padding:14px">لا توجد بيانات</p></div>
+      </div>
+
+      <div class="card">
+        <div class="card-h amber"><div class="ch-ico">📊</div><h3>تفصيل المصروفات</h3></div>
+        <div class="card-b" id="r-breakdown"></div>
+      </div>
+      <div class="table-wrap">
+        <div class="table-head"><span class="th-t">آخر 10 حركات</span></div>
+        <div class="scroll-x"><table>
+          <thead><tr><th>التاريخ</th><th>النوع</th><th>البيان</th><th>بواسطة</th><th>وارد</th><th>صادر</th><th>الرصيد</th></tr></thead>
+          <tbody id="r-recent"></tbody>
+        </table></div>
+      </div>
+    </div>
+
+    <!-- إدارة المستخدمين -->
+    <div id="pg-users" class="page">
+      <div class="pg-header"><h2>👥 إدارة المستخدمين</h2><p>أضف مستخدمين وحدد الأقسام التي يستطيعون الوصول إليها</p></div>
+
+      <div class="setting-group">
+        <div class="sg-h">👤 المستخدمون الحاليون</div>
+        <div id="users-list"><div style="padding:16px;color:var(--text3);text-align:center">جاري التحميل...</div></div>
+      </div>
+
+      <div class="setting-group">
+        <div class="sg-h">➕ إضافة مستخدم جديد</div>
+        <div style="padding:16px">
+          <div class="fg">
+            <div><label>الاسم</label><input type="text" id="new-name" placeholder="اسم المستخدم"></div>
+            <div><label>البريد الإلكتروني</label><input type="email" id="new-email" placeholder="user@email.com" inputmode="email"></div>
+            <div><label>كلمة المرور</label><input type="password" id="new-password" placeholder="6 أحرف على الأقل"></div>
+            <div><label>كلمة مرورك أنت</label><input type="password" id="current-pass-for-add" placeholder="لتأكيد الهوية"></div>
+          </div>
+
+          <!-- الصلاحيات المخصصة -->
+          <div style="margin-top:14px">
+            <div class="sdv">الأقسام المسموح بها لهذا المستخدم</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px">
+              <label class="perm-card" onclick="togglePerm(this,'pg-dash')">
+                <div class="perm-icon">🏠</div>
+                <div class="perm-label">الصفحة الرئيسية</div>
+                <div class="perm-check-box"><span>✓</span></div>
+                <input type="checkbox" class="perm-check" value="pg-dash" style="display:none">
+              </label>
+              <label class="perm-card" onclick="togglePerm(this,'pg-meters')">
+                <div class="perm-icon">📏</div>
+                <div class="perm-label">سندات الأمتار</div>
+                <div class="perm-check-box"><span>✓</span></div>
+                <input type="checkbox" class="perm-check" value="pg-meters" style="display:none">
+              </label>
+              <label class="perm-card" onclick="togglePerm(this,'pg-custody')">
+                <div class="perm-icon">🗂</div>
+                <div class="perm-label">العهدة</div>
+                <div class="perm-check-box"><span>✓</span></div>
+                <input type="checkbox" class="perm-check" value="pg-custody" style="display:none">
+              </label>
+              <label class="perm-card" onclick="togglePerm(this,'pg-expense')">
+                <div class="perm-icon">💸</div>
+                <div class="perm-label">المصروفات</div>
+                <div class="perm-check-box"><span>✓</span></div>
+                <input type="checkbox" class="perm-check" value="pg-expense" style="display:none">
+              </label>
+              <label class="perm-card" onclick="togglePerm(this,'pg-ledger')">
+                <div class="perm-icon">📒</div>
+                <div class="perm-label">دفتر الحركات</div>
+                <div class="perm-check-box"><span>✓</span></div>
+                <input type="checkbox" class="perm-check" value="pg-ledger" style="display:none">
+              </label>
+              <label class="perm-card" onclick="togglePerm(this,'pg-report')">
+                <div class="perm-icon">📊</div>
+                <div class="perm-label">التقارير</div>
+                <div class="perm-check-box"><span>✓</span></div>
+                <input type="checkbox" class="perm-check" value="pg-report" style="display:none">
+              </label>
+            </div>
+            <p style="font-size:.7rem;color:var(--text3);margin-top:8px">اضغط على القسم لتفعيله أو إلغائه</p>
+          </div>
+
+          <div class="br" style="margin-top:14px">
+            <button class="btn btn-blue" id="add-user-btn" onclick="addUser()">➕ إضافة المستخدم</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- الورديات -->
+    <div id="pg-shifts" class="page">
+      <div class="pg-header"><h2>🔄 الورديات</h2><p>إدارة ومتابعة ورديات العمل</p></div>
+
+      <!-- زر إقفال / فتح وردية للموظف -->
+      <div id="shift-employee-panel" style="display:none">
+        <div class="card" id="active-shift-card">
+          <div class="card-h blue"><div class="ch-ico">🔄</div><h3 id="shift-card-title">الوردية الحالية</h3></div>
+          <div class="card-b" id="shift-card-body">
+            <div style="text-align:center;padding:20px">
+              <div style="font-size:3rem;margin-bottom:10px">🔄</div>
+              <p style="color:var(--text3);margin-bottom:16px">لا توجد وردية نشطة</p>
+              <button class="btn btn-blue" onclick="startShift()" style="max-width:200px">▶ بدء وردية جديدة</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- لوحة المدير - كل الورديات -->
+      <div id="shift-admin-panel" style="display:none">
+        <div class="table-wrap">
+          <div class="table-head">
+            <span class="th-t">📋 جميع الورديات</span>
+            <span class="th-c" id="shifts-count"></span>
+          </div>
+          <div id="shifts-list" style="padding:8px"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- الإعدادات -->
+    <div id="pg-settings" class="page">
+      <div class="pg-header"><h2>⚙️ الإعدادات</h2></div>
+      <div class="setting-group">
+        <div class="sg-h">👤 حسابي</div>
+        <div class="sg-row">
+          <span class="sg-ico">🧑</span>
+          <div class="sg-info">
+            <div class="sg-label" id="s-username">—</div>
+            <div class="sg-desc" id="s-email">—</div>
+          </div>
+          <span id="s-role-badge" style="font-size:.72rem;font-weight:700;padding:3px 10px;border-radius:10px;background:var(--b200);color:var(--b600)">—</span>
+        </div>
+        <div class="sg-row">
+          <span class="sg-ico">🚪</span>
+          <div class="sg-info"><div class="sg-label">تسجيل الخروج</div><div class="sg-desc">الخروج من الحساب الحالي</div></div>
+          <button class="sg-btn danger" onclick="doLogout()">خروج</button>
+        </div>
+      </div>
+      <div class="setting-group">
+        <div class="sg-h">⚙️ معلومات النظام</div>
+        <div class="sg-row">
+          <span class="sg-ico">💰</span>
+          <div class="sg-info"><div class="sg-label">سعر المتر</div><div class="sg-desc">السعر المستخدم في حساب الفواتير</div></div>
+          <span style="font-weight:700;color:var(--b600)">14 ر.س</span>
+        </div>
+        <div class="sg-row">
+          <span class="sg-ico">☁️</span>
+          <div class="sg-info"><div class="sg-label">قاعدة البيانات</div><div class="sg-desc">Firebase Firestore — مشتركة بين جميع المستخدمين</div></div>
+          <span style="font-size:.72rem;font-weight:700;color:var(--green)">✅ متصل</span>
+        </div>
+      </div>
+    </div>
+
+  </div><!-- /content -->
+</div><!-- /main -->
+</div><!-- /app-wrap -->
+
+<!-- OFFLINE BADGE -->
+<div class="offline-badge" id="offline-badge">⚡ غير متصل</div>
+
+<!-- TOAST -->
+<div class="toast" id="toast-el"></div>
+
+<!-- EDIT MODAL -->
+<div class="mo" id="edit-mo">
+  <div class="mo-box">
+    <h3>✏️ تعديل الحركة</h3>
+    <div class="fg">
+      <div><label>التاريخ</label><input type="date" id="ed-date"></div>
+      <div><label>المرجع</label><input type="text" id="ed-ref"></div>
+      <div class="full"><label>البيان</label><input type="text" id="ed-desc"></div>
+      <div><label>وارد</label><input type="number" id="ed-deb" placeholder="0" min="0"></div>
+      <div><label>صادر</label><input type="number" id="ed-crd" placeholder="0" min="0"></div>
+      <div><label>أمتار</label><input type="number" id="ed-met" placeholder="0" min="0"></div>
+      <div class="full"><label>ملاحظات</label><input type="text" id="ed-notes"></div>
+    </div>
+    <div class="br">
+      <button class="btn btn-blue" onclick="saveEdit()">✔ حفظ</button>
+      <button class="btn btn-ghost" onclick="closeMo('edit-mo')">إلغاء</button>
+    </div>
+  </div>
+</div>
+
+<!-- CONFIRM DELETE -->
+<div class="mo" id="confirm-mo">
+  <div class="mo-box" style="max-width:320px">
+    <div class="confirm-body">
+      <div class="ci">🗑</div>
+      <h3 style="justify-content:center;border-color:var(--red)">تأكيد الحذف</h3>
+      <p>هل تريد حذف هذه الحركة نهائياً؟</p>
+    </div>
+    <div class="br">
+      <button class="btn btn-red" id="confirm-del-btn">حذف</button>
+      <button class="btn btn-ghost" onclick="closeMo('confirm-mo')">إلغاء</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// تحديث الإعدادات عند فتح صفحتها
+document.querySelector('.sb-item[data-page="pg-settings"]')?.addEventListener('click', function() {
+  setTimeout(() => {
+    if (window._currentUser) {
+      document.getElementById('s-username').textContent = document.getElementById('tb-username')?.textContent || '—';
+      document.getElementById('s-email').textContent = window._currentUser?.email || '—';
+      document.getElementById('s-role-badge').textContent = {admin:'مدير',editor:'محرر',viewer:'مراقب'}[window._currentRole] || '—';
+    }
+  }, 100);
+});
+
+// تصدير مختصر — داشبورد فقط
+window.exportShortPDF = function() {
+  if(!DB_entries.length){ toast('⚠ لا توجد بيانات','err'); return; }
+  let totD=0,totC=0,totM=0,invM=0,invE=0,invC=0,totExp=0;
+  DB_entries.forEach(e=>{
+    totD+=(e.deb||0);totC+=(e.crd||0);totM+=(e.met||0);
+    if(e.type==='meter')invM++;
+    if(e.type==='expense'){invE++;totExp+=(e.crd||0);}
+    if(e.type==='custody_r'||e.type==='custody_d')invC++;
+  });
+  const bal=totD-totC;
+  const fEN2=n=>(n||0).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+  const dateStr=new Date().toLocaleDateString('ar-SA',{weekday:'long',year:'numeric',month:'long',day:'numeric'});
+  const html=`<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="UTF-8">
+  <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;700;900&display=swap" rel="stylesheet">
+  <style>
+    body{font-family:'Tajawal',sans-serif;direction:rtl;padding:28px;color:#0f172a;background:#fff}
+    h2{text-align:center;background:#0a1628;color:#fff;padding:16px;border-radius:12px;margin-bottom:10px;font-size:16px}
+    .meta{text-align:center;color:#64748b;margin-bottom:20px;font-size:10px}
+    .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;margin-bottom:14px}
+    .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:14px}
+    .card{background:#f0f5ff;border:2px solid #dde8ff;border-radius:12px;padding:18px;text-align:center}
+    .card.g{border-color:#15803d;background:#dcfce7}
+    .card.r{border-color:#b91c1c;background:#fee2e2}
+    .card.b{border-color:#1d4ed8;background:#dbeafe}
+    .card.a{border-color:#d97706;background:#fef3c7}
+    .card .lbl{font-size:10px;color:#64748b;text-transform:uppercase;font-weight:700;margin-bottom:6px;letter-spacing:.05em}
+    .card .val{font-size:22px;font-weight:900}
+    .card.g .val{color:#15803d}.card.r .val{color:#b91c1c}
+    .card.b .val{color:#1d4ed8}.card.a .val{color:#d97706}
+    .card .unit{font-size:11px;color:#94a3b8;margin-top:3px}
+    .sec{font-size:10px;font-weight:800;color:#334155;text-transform:uppercase;letter-spacing:.08em;margin:16px 0 10px;padding-right:8px;border-right:4px solid #2563eb}
+    @media print{@page{size:A4 portrait;margin:15mm}}
+  </style></head><body>
+  <h2>🏦 نظام العهدة — الملخص المالي</h2>
+  <div class="meta">${dateStr}</div>
+  <div class="sec">الرصيد والأمتار</div>
+  <div class="grid">
+    <div class="card ${bal>=0?'g':'r'}">
+      <div class="lbl">الرصيد الحالي</div>
+      <div class="val">${fEN2(bal)}</div>
+      <div class="unit">ريال سعودي</div>
+    </div>
+    <div class="card b">
+      <div class="lbl">إجمالي الأمتار</div>
+      <div class="val">${totM.toLocaleString('en-US')}</div>
+      <div class="unit">متر مربع</div>
+    </div>
+  </div>
+  <div class="sec">المبالغ</div>
+  <div class="grid">
+    <div class="card g">
+      <div class="lbl">إجمالي الوارد</div>
+      <div class="val">${fEN2(totD)}</div>
+      <div class="unit">ريال</div>
+    </div>
+    <div class="card r">
+      <div class="lbl">إجمالي الصادر</div>
+      <div class="val">${fEN2(totC)}</div>
+      <div class="unit">ريال</div>
+    </div>
+  </div>
+  <div class="sec">السجلات</div>
+  <div class="grid3">
+    <div class="card b">
+      <div class="lbl">📏 سندات الأمتار</div>
+      <div class="val">${invM}</div>
+      <div class="unit">سند</div>
+    </div>
+    <div class="card a">
+      <div class="lbl">💸 فواتير المصروفات</div>
+      <div class="val">${invE}</div>
+      <div class="unit">فاتورة</div>
+    </div>
+    <div class="card">
+      <div class="lbl">🗂 حركات العهدة</div>
+      <div class="val">${invC}</div>
+      <div class="unit">حركة</div>
+    </div>
+  </div>
+  <script>window.onload=()=>{window.print();}<\/script>
+  </body></html>`;
+  const win=window.open('','_blank');win.document.write(html);win.document.close();
+  toast('🖨 جاري الطباعة...','ok');
+};
+
+window.exportShortExcel = function() {
+  if(!DB_entries.length){ toast('⚠ لا توجد بيانات','err'); return; }
+  let totD=0,totC=0,totM=0,invM=0,invE=0,invC=0,totExp=0;
+  DB_entries.forEach(e=>{
+    totD+=(e.deb||0);totC+=(e.crd||0);totM+=(e.met||0);
+    if(e.type==='meter')invM++;
+    if(e.type==='expense'){invE++;totExp+=(e.crd||0);}
+    if(e.type==='custody_r'||e.type==='custody_d')invC++;
+  });
+  const bal=totD-totC;
+  const fEN2=n=>(n||0).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+  const ws=XLSX.utils.aoa_to_sheet([]);ws['!rightToLeft']=true;
+  function med(){return{top:{style:'medium',color:{rgb:'FF0A1628'}},bottom:{style:'medium',color:{rgb:'FF0A1628'}},left:{style:'medium',color:{rgb:'FF0A1628'}},right:{style:'medium',color:{rgb:'FF0A1628'}}};}
+  function thin(){return{top:{style:'thin',color:{rgb:'FFDDE8FF'}},bottom:{style:'thin',color:{rgb:'FFDDE8FF'}},left:{style:'thin',color:{rgb:'FFDDE8FF'}},right:{style:'thin',color:{rgb:'FFDDE8FF'}}};}
+  const cen={horizontal:'center',vertical:'center',readingOrder:2};const rit={horizontal:'right',vertical:'center',readingOrder:2};
+  XLSX.utils.sheet_add_aoa(ws,[['نظام العهدة — الملخص المالي','']],{origin:'A1'});
+  XLSX.utils.sheet_add_aoa(ws,[[`التاريخ: ${new Date().toLocaleDateString('ar-SA')}`,'']],{origin:'A2'});
+  XLSX.utils.sheet_add_aoa(ws,[['البيان','القيمة']],{origin:'A3'});
+  const rows=[
+    ['الرصيد الحالي (ريال)',bal],
+    ['إجمالي الوارد (ريال)',totD],
+    ['إجمالي الصادر (ريال)',totC],
+    ['إجمالي الأمتار (م)',totM],
+    ['📏 سندات الأمتار',invM],
+    ['💸 فواتير المصروفات',invE],
+    ['🗂 حركات العهدة',invC],
+    ['📋 إجمالي الحركات',DB_entries.length],
+  ];
+  XLSX.utils.sheet_add_aoa(ws,rows,{origin:'A4'});
+  const S={
+    title:{font:{bold:true,sz:13,color:{rgb:'FFFFFFFF'}},fill:{fgColor:{rgb:'FF0A1628'}},alignment:cen,border:med()},
+    hdr:  {font:{bold:true,sz:10,color:{rgb:'FFFFFFFF'}},fill:{fgColor:{rgb:'FF1A3A6B'}},alignment:cen,border:med()},
+    rowW: {font:{sz:10},alignment:rit,border:thin()},
+    rowA: {font:{sz:10},fill:{fgColor:{rgb:'FFF0F5FF'}},alignment:rit,border:thin()},
+    g:    {font:{bold:true,sz:11,color:{rgb:'FF15803D'}},fill:{fgColor:{rgb:'FFDCFCE7'}},alignment:cen,border:thin()},
+    r:    {font:{bold:true,sz:11,color:{rgb:'FFB91C1C'}},fill:{fgColor:{rgb:'FFFEE2E2'}},alignment:cen,border:thin()},
+    b:    {font:{bold:true,sz:11,color:{rgb:'FF1D4ED8'}},fill:{fgColor:{rgb:'FFDBEAFE'}},alignment:cen,border:thin()},
+    n:    {font:{bold:true,sz:11,color:{rgb:'FF0F172A'}},alignment:cen,border:thin()},
+  };
+  ws['A1'].s=S.title;ws['B1'].s=S.title;ws['A2'].s={font:{sz:10,color:{rgb:'FF93C5FD'}},fill:{fgColor:{rgb:'FF0F2040'}},alignment:rit};ws['B2'].s=ws['A2'].s;
+  ws['A3'].s=S.hdr;ws['B3'].s=S.hdr;
+  rows.forEach(([,v],i)=>{
+    const r=i+4;const alt=i%2!==0;const bg=alt?{fgColor:{rgb:'FFF0F5FF'}}:{};
+    ws[`A${r}`].s={...S.rowW,fill:bg};
+    if(ws[`B${r}`]){
+      const color=i===0?(bal>=0?'g':'r'):i===1?'g':i===2?'r':'b';
+      ws[`B${r}`].s={...(S[color]||S.n),fill:bg};
+      if(i<4)ws[`B${r}`].z='#,##0.00';
+    }
+  });
+  ws['!merges']=[{s:{r:0,c:0},e:{r:0,c:1}},{s:{r:1,c:0},e:{r:1,c:1}}];
+  ws['!cols']=[{wch:34},{wch:20}];ws['!rows']=[{hpt:28},{hpt:18},{hpt:22}];
+  const wb=XLSX.utils.book_new();if(!wb.Workbook)wb.Workbook={};if(!wb.Workbook.Views)wb.Workbook.Views=[{}];wb.Workbook.Views[0].RTL=true;
+  XLSX.utils.book_append_sheet(wb,ws,'الملخص');
+  XLSX.writeFile(wb,`ملخص_عهدة_${new Date().toISOString().split('T')[0]}.xlsx`);
+  toast('✅ تم تصدير الملخص','ok');
+};
+</script>
+
+</body>
+</html>
